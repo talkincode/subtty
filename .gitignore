@@ -1,0 +1,6 @@
+/target
+Cargo.lock
+*.exe
+config.json
+*.local.json
+.DS_Store
