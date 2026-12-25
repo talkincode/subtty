@@ -30,7 +30,7 @@ You can also pass `--psk <64-hex>`, set `SUBTTY_PSK`, or load a Subnetra-compati
 ### 2. Install client (macOS / Linux via Homebrew) & built-in Agent Skill
 
 ```bash
-# Install via talkincode Homebrew tap (for private repo, ensure HOMEBREW_GITHUB_API_TOKEN or `gh auth login` is active)
+# Install via talkincode Homebrew tap
 brew install talkincode/tap/subtty
 
 # Install the built-in Agent SKILL.md to ~/.agents/skills/subtty/SKILL.md
