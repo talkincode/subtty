@@ -339,3 +339,269 @@ fn e2e_wire_v1_auth_exec_and_interactive_pty() {
     stop.store(true, Ordering::Relaxed);
     let _ = agent_thread.join();
 }
+
+#[test]
+fn e2e_wire_v1_file_put_and_get() {
+    use blake2::digest::{consts::U32, Digest};
+    use blake2::Blake2b;
+    use subtty::protocol::FILE_CHUNK_SIZE;
+
+    let psk = parse_psk_hex("7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b")
+        .unwrap();
+    let auth_key = derive_default_auth_key(&psk);
+    let epoch = current_boot_epoch().unwrap();
+
+    let hub_udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    hub_udp.set_nonblocking(true).unwrap();
+    let hub_addr = hub_udp.local_addr().unwrap();
+
+    let agent_link = WireLink::new(&psk, 11, 1, true, epoch).unwrap();
+    let mut hub_link = WireLink::new(&psk, 1, 11, true, epoch).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_agent = Arc::clone(&stop);
+    let stats = Arc::new(NetStats::default());
+
+    let agent_thread = thread::spawn(move || {
+        let cfg = ReactorConfig {
+            hub_addr,
+            overlay_ip: Ipv4Addr::new(10, 70, 0, 10),
+            overlay_prefix: 24,
+            listen_port: 2222,
+            mtu: 1380,
+            keepalive_secs: 15,
+            debug: false,
+        };
+        let _ = run_tunnel_reactor(cfg, agent_link, stop_agent, stats, move |stream| {
+            thread::spawn(move || {
+                handle_channel_session(stream, auth_key, "/bin/sh".to_string(), false);
+            });
+        });
+    });
+
+    // Wait for initial keepalive
+    let mut agent_udp_addr = None;
+    let mut buf = [0u8; MAX_WIRE + 64];
+    let ka_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < ka_deadline {
+        if let Ok((n, src)) = hub_udp.recv_from(&mut buf) {
+            if hub_link.decode_ingress(&buf[..n]) == Some(IngressPacket::Keepalive) {
+                agent_udp_addr = Some(src);
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(agent_udp_addr.is_some());
+
+    // Prepare 100 KB binary payload (spans 4 x 32KB chunks)
+    let payload: Vec<u8> = (0..100_000usize).map(|i| ((i * 31 + 17) & 0xff) as u8).collect();
+    let mut h = Blake2b::<U32>::new();
+    h.update(&payload);
+    let expected_hash: [u8; 32] = h.finalize().into();
+
+    let remote_file = std::env::temp_dir().join(format!("subtty_e2e_file_{}.bin", std::process::id()));
+    let _ = std::fs::remove_file(&remote_file);
+    let remote_path_str = remote_file.to_string_lossy().into_owned();
+
+    // Helper closure to drive one file transfer over Wire v1 + smoltcp
+    let drive_file_op = |hub_link: &mut WireLink,
+                         agent_udp_addr: &mut Option<std::net::SocketAddr>,
+                         mode: SessionMode,
+                         path: &str,
+                         send_data: Option<&[u8]>,
+                         local_port: u16|
+     -> Result<Vec<u8>, String> {
+        let mut dev = MemDevice {
+            rx: VecDeque::new(),
+            tx: VecDeque::new(),
+        };
+        let start = Instant::now();
+        let now = |s: Instant| SmolInstant::from_millis(s.elapsed().as_millis() as i64);
+        let mut iface =
+            Interface::new(IfaceConfig::new(HardwareAddress::Ip), &mut dev, now(start));
+        iface.update_ip_addrs(|addrs| {
+            addrs
+                .push(IpCidr::new(
+                    IpAddress::Ipv4(Ipv4Address::new(10, 70, 0, 2)),
+                    24,
+                ))
+                .unwrap();
+        });
+        let mut sockets = SocketSet::new(vec![]);
+        let sock = TcpSocket::new(
+            TcpSocketBuffer::new(vec![0u8; 65536]),
+            TcpSocketBuffer::new(vec![0u8; 65536]),
+        );
+        let sh = sockets.add(sock);
+        sockets
+            .get_mut::<TcpSocket>(sh)
+            .connect(
+                iface.context(),
+                (Ipv4Address::new(10, 70, 0, 10), 2222),
+                local_port,
+            )
+            .unwrap();
+
+        let mut rx_stream = Vec::new();
+        let mut tx_queue = VecDeque::<u8>::new();
+        let mut stage = 0u8;
+        let mut downloaded = Vec::new();
+        let mut udp_buf = [0u8; MAX_WIRE + 64];
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            loop {
+                match hub_udp.recv_from(&mut udp_buf) {
+                    Ok((n, src)) => {
+                        if let Some(pkt) = hub_link.decode_ingress(&udp_buf[..n]) {
+                            *agent_udp_addr = Some(src);
+                            if let IngressPacket::Data(ip_pkt) = pkt {
+                                dev.rx.push_back(ip_pkt);
+                            }
+                        }
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => break,
+                }
+            }
+
+            iface.poll(now(start), &mut dev, &mut sockets);
+            if let Some(dst) = *agent_udp_addr {
+                while let Some(ip_pkt) = dev.tx.pop_front() {
+                    let dg = hub_link.encode_data(&ip_pkt).unwrap();
+                    let _ = hub_udp.send_to(&dg, dst);
+                }
+            }
+
+            let s = sockets.get_mut::<TcpSocket>(sh);
+            if s.can_recv() {
+                let mut tmp = [0u8; 8192];
+                if let Ok(n) = s.recv_slice(&mut tmp) {
+                    rx_stream.extend_from_slice(&tmp[..n]);
+                }
+            }
+
+            loop {
+                if rx_stream.len() < 5 {
+                    break;
+                }
+                let len = u32::from_be_bytes([rx_stream[1], rx_stream[2], rx_stream[3], rx_stream[4]])
+                    as usize;
+                if rx_stream.len() < 5 + len {
+                    break;
+                }
+                let frame_bytes: Vec<u8> = rx_stream.drain(..5 + len).collect();
+                let frame = read_frame(&mut Cursor::new(frame_bytes)).unwrap();
+                match (stage, frame) {
+                    (0, Frame::AuthChallenge(nonce)) => {
+                        let proof = compute_auth_proof(&auth_key, &nonce);
+                        let mut b = Vec::new();
+                        write_frame(
+                            &mut b,
+                            &Frame::AuthResponse(AuthRequest {
+                                proof,
+                                mode,
+                                cols: 80,
+                                rows: 24,
+                                command: path.to_string(),
+                            }),
+                        )
+                        .unwrap();
+                        tx_queue.extend(b);
+                        stage = 1;
+                    }
+                    (1, Frame::AuthOk) => {
+                        stage = 2;
+                        if let Some(data) = send_data {
+                            let mut b = Vec::new();
+                            write_frame(&mut b, &Frame::FileMeta(data.len() as u64)).unwrap();
+                            for chunk in data.chunks(FILE_CHUNK_SIZE) {
+                                write_frame(&mut b, &Frame::Data(chunk.to_vec())).unwrap();
+                            }
+                            write_frame(&mut b, &Frame::FileDone(expected_hash)).unwrap();
+                            tx_queue.extend(b);
+                        }
+                    }
+                    (2, Frame::FileOk) => {
+                        s.close();
+                        return Ok(downloaded);
+                    }
+                    (2, Frame::FileMeta(_)) => {}
+                    (2, Frame::Data(chunk)) => {
+                        downloaded.extend_from_slice(&chunk);
+                    }
+                    (2, Frame::FileDone(got_hash)) => {
+                        assert_eq!(got_hash, expected_hash);
+                        let mut b = Vec::new();
+                        write_frame(&mut b, &Frame::FileOk).unwrap();
+                        tx_queue.extend(b);
+                        s.close();
+                        return Ok(downloaded);
+                    }
+                    (_, Frame::FileErr(msg)) => {
+                        s.close();
+                        return Err(msg);
+                    }
+                    _ => {}
+                }
+            }
+
+            if !tx_queue.is_empty() && s.can_send() {
+                let (a, _) = tx_queue.as_slices();
+                if let Ok(n) = s.send_slice(a) {
+                    tx_queue.drain(..n);
+                }
+            }
+
+            iface.poll(now(start), &mut dev, &mut sockets);
+            if let Some(dst) = *agent_udp_addr {
+                while let Some(ip_pkt) = dev.tx.pop_front() {
+                    let dg = hub_link.encode_data(&ip_pkt).unwrap();
+                    let _ = hub_udp.send_to(&dg, dst);
+                }
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        Err("timeout".into())
+    };
+
+    // 1. PUT 100 KB binary file
+    drive_file_op(
+        &mut hub_link,
+        &mut agent_udp_addr,
+        SessionMode::FilePut,
+        &remote_path_str,
+        Some(&payload),
+        41001,
+    )
+    .expect("file put should succeed");
+    assert_eq!(std::fs::read(&remote_file).unwrap(), payload);
+
+    // 2. GET 100 KB binary file back
+    let got = drive_file_op(
+        &mut hub_link,
+        &mut agent_udp_addr,
+        SessionMode::FileGet,
+        &remote_path_str,
+        None,
+        41002,
+    )
+    .expect("file get should succeed");
+    assert_eq!(got, payload);
+
+    // 3. Failure path: GET missing file returns FileErr
+    let missing = drive_file_op(
+        &mut hub_link,
+        &mut agent_udp_addr,
+        SessionMode::FileGet,
+        "/nonexistent/subtty_missing_file_xyz",
+        None,
+        41003,
+    );
+    assert!(missing.is_err(), "missing file must return FileErr");
+
+    let _ = std::fs::remove_file(&remote_file);
+    stop.store(true, Ordering::Relaxed);
+    let _ = agent_thread.join();
+}

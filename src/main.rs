@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::thread;
-use subtty::client::run_client;
+use subtty::client::{run_client, run_file_get, run_file_put};
 use subtty::config::{AgentArgs, AgentConfig};
 use subtty::netstack::{run_tunnel_reactor, NetStats, ReactorConfig};
 use subtty::prompt::prompt_secret;
@@ -29,6 +29,10 @@ USAGE:
   subtty connect [IP:PORT] [CLIENT OPTIONS] Open an interactive remote terminal
   subtty exec [IP:PORT] [CLIENT OPTIONS] -- <CMD...>
                                             Execute a single remote command
+  subtty put [IP:PORT] <LOCAL> <REMOTE> [CLIENT OPTIONS]
+                                            Upload a file with BLAKE2b-256 verification
+  subtty get [IP:PORT] <REMOTE> <LOCAL> [CLIENT OPTIONS]
+                                            Download a file with BLAKE2b-256 verification
   subtty skill <install|print> [--dir PATH] Install or print the built-in Agent SKILL.md
 
 AGENT OPTIONS (parameterized, no config file required):
@@ -284,6 +288,112 @@ fn cmd_skill(args: &[String]) -> Result<(), String> {
     }
 }
 
+fn resolve_client_auth_key(
+    psk_opt: Option<String>,
+    token_opt: Option<String>,
+) -> Result<[u8; 32], String> {
+    let env_token = env::var("SUBTTY_TOKEN").ok().filter(|s| !s.is_empty());
+    let env_psk = env::var("SUBTTY_PSK").ok().filter(|s| !s.is_empty());
+
+    if let Some(tok) = token_opt.or(env_token) {
+        Ok(derive_token_auth_key(&tok))
+    } else if let Some(psk_s) = psk_opt.or(env_psk) {
+        let psk = parse_psk_hex(&psk_s)?;
+        Ok(derive_default_auth_key(&psk))
+    } else {
+        let secret = prompt_secret(
+            Some("No --token/--psk provided. Press Enter to input secret (hidden)... "),
+            "Enter PSK (64-hex) or token (hidden): ",
+        )
+        .map_err(|e| format!("failed to read secret: {e}"))?;
+        if secret.len() == 64 && parse_psk_hex(&secret).is_ok() {
+            Ok(derive_default_auth_key(&parse_psk_hex(&secret)?))
+        } else if !secret.is_empty() {
+            Ok(derive_token_auth_key(&secret))
+        } else {
+            Err("empty secret".to_string())
+        }
+    }
+}
+
+fn cmd_file_transfer(args: &[String], is_put: bool) -> Result<i32, String> {
+    let mut positionals: Vec<String> = Vec::new();
+    let mut psk_opt: Option<String> = None;
+    let mut token_opt: Option<String> = None;
+    let mut timeout_secs: Option<u64> = None;
+    let mut debug = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--psk" => {
+                i += 1;
+                psk_opt = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| "missing value for --psk".to_string())?,
+                );
+            }
+            "--token" => {
+                i += 1;
+                token_opt = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| "missing value for --token".to_string())?,
+                );
+            }
+            "--timeout" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --timeout".to_string())?;
+                timeout_secs = Some(
+                    v.parse()
+                        .map_err(|_| format!("invalid --timeout '{v}'"))?,
+                );
+            }
+            "--debug" | "-d" => debug = true,
+            other if other.starts_with('-') => {
+                return Err(format!("unknown option '{other}'"));
+            }
+            other => positionals.push(other.to_string()),
+        }
+        i += 1;
+    }
+
+    let (target, src, dst) = match positionals.len() {
+        3 => (
+            positionals[0].clone(),
+            positionals[1].clone(),
+            positionals[2].clone(),
+        ),
+        2 => {
+            let t = env::var("SUBTTY_TARGET")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "missing target <IP:PORT> (provide 3 positional args or set SUBTTY_TARGET)"
+                        .to_string()
+                })?;
+            (t, positionals[0].clone(), positionals[1].clone())
+        }
+        _ => {
+            let verb = if is_put { "put" } else { "get" };
+            return Err(format!(
+                "usage: subtty {verb} [IP:PORT] <SRC> <DST> [--timeout SECS]"
+            ));
+        }
+    };
+
+    let auth_key = resolve_client_auth_key(psk_opt, token_opt)?;
+    if is_put {
+        run_file_put(&target, auth_key, &src, &dst, timeout_secs, debug)?;
+    } else {
+        run_file_get(&target, auth_key, &src, &dst, timeout_secs, debug)?;
+    }
+    Ok(0)
+}
+
 fn cmd_client(args: &[String], mode: SessionMode) -> Result<i32, String> {
     let mut target_opt: Option<String> = None;
     let mut psk_opt: Option<String> = None;
@@ -351,29 +461,7 @@ fn cmd_client(args: &[String], mode: SessionMode) -> Result<i32, String> {
         return Err("subtty exec requires a command after --".to_string());
     }
 
-    let env_token = env::var("SUBTTY_TOKEN").ok().filter(|s| !s.is_empty());
-    let env_psk = env::var("SUBTTY_PSK").ok().filter(|s| !s.is_empty());
-
-    let auth_key = if let Some(tok) = token_opt.or(env_token) {
-        derive_token_auth_key(&tok)
-    } else if let Some(psk_s) = psk_opt.or(env_psk) {
-        let psk = parse_psk_hex(&psk_s)?;
-        derive_default_auth_key(&psk)
-    } else {
-        let secret = prompt_secret(
-            Some("No --token/--psk provided. Press Enter to input secret (hidden)... "),
-            "Enter PSK (64-hex) or token (hidden): ",
-        )
-        .map_err(|e| format!("failed to read secret: {e}"))?;
-        if secret.len() == 64 && parse_psk_hex(&secret).is_ok() {
-            derive_default_auth_key(&parse_psk_hex(&secret)?)
-        } else if !secret.is_empty() {
-            derive_token_auth_key(&secret)
-        } else {
-            return Err("empty secret".to_string());
-        }
-    };
-
+    let auth_key = resolve_client_auth_key(psk_opt, token_opt)?;
     run_client(&target, auth_key, mode, command, timeout_secs, debug)
 }
 
@@ -393,6 +481,8 @@ fn main() -> ExitCode {
         "service" => cmd_service(&args[1..]).map(|()| 0),
         "connect" => cmd_client(&args[1..], SessionMode::Interactive),
         "exec" => cmd_client(&args[1..], SessionMode::Exec),
+        "put" => cmd_file_transfer(&args[1..], true),
+        "get" => cmd_file_transfer(&args[1..], false),
         "skill" => cmd_skill(&args[1..]).map(|()| 0),
         s if s.starts_with('-') => cmd_agent(&args).map(|()| 0),
         other => Err(format!("unknown command '{other}' (run `subtty --help`)")),

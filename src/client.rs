@@ -6,15 +6,20 @@
 //! and streams PTY I/O + resize events until exit.
 
 use crate::protocol::{
-    compute_auth_proof, read_frame, write_frame, AuthRequest, Frame, SessionMode,
+    compute_auth_proof, read_frame, write_frame, AuthRequest, Frame, SessionMode, FILE_CHUNK_SIZE,
 };
 use crate::wire::Key;
+use blake2::digest::{consts::U32, Digest};
+use blake2::Blake2b;
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
+use subtle::ConstantTimeEq;
 
 pub fn run_client(
     target: &str,
@@ -291,4 +296,235 @@ impl Drop for RawTerminalGuard {
             SetConsoleMode(self.out_handle, self.orig_out_mode);
         }
     }
+}
+
+fn connect_and_auth(
+    target: &str,
+    auth_key: Key,
+    mode: SessionMode,
+    command: String,
+    timeout_secs: Option<u64>,
+    debug: bool,
+) -> Result<TcpStream, String> {
+    if debug {
+        eprintln!("[DEBUG] connecting to {target} (mode={mode:?}, timeout={timeout_secs:?})...");
+    }
+    let mut stream =
+        TcpStream::connect(target).map_err(|e| format!("failed to connect to {target}: {e}"))?;
+    let _ = stream.set_nodelay(true);
+    if let Some(secs) = timeout_secs {
+        let d = Some(Duration::from_secs(secs.max(1)));
+        let _ = stream.set_read_timeout(d);
+        let _ = stream.set_write_timeout(d);
+    }
+
+    let nonce = match read_frame(&mut stream)
+        .map_err(|e| format!("failed to read auth challenge: {e}"))?
+    {
+        Frame::AuthChallenge(n) => n,
+        other => return Err(format!("unexpected initial frame: {other:?}")),
+    };
+
+    let proof = compute_auth_proof(&auth_key, &nonce);
+    write_frame(
+        &mut stream,
+        &Frame::AuthResponse(AuthRequest {
+            proof,
+            mode,
+            cols: 80,
+            rows: 24,
+            command,
+        }),
+    )
+    .map_err(|e| format!("failed to send auth response: {e}"))?;
+
+    match read_frame(&mut stream).map_err(|e| format!("failed to read auth verdict: {e}"))? {
+        Frame::AuthOk => Ok(stream),
+        Frame::AuthErr(msg) => Err(format!("server rejected auth: {msg}")),
+        other => Err(format!("unexpected auth verdict: {other:?}")),
+    }
+}
+
+fn hex_prefix(hash: &[u8; 32]) -> String {
+    let mut s = String::with_capacity(16);
+    for b in &hash[..8] {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+/// Upload a local file to `remote_path` with streaming 32KB chunks and BLAKE2b-256 verification.
+pub fn run_file_put(
+    target: &str,
+    auth_key: Key,
+    local_path: &str,
+    remote_path: &str,
+    timeout_secs: Option<u64>,
+    debug: bool,
+) -> Result<(), String> {
+    let mut file =
+        File::open(local_path).map_err(|e| format!("failed to open '{local_path}': {e}"))?;
+    let size = file
+        .metadata()
+        .map_err(|e| format!("failed to stat '{local_path}': {e}"))?
+        .len();
+
+    let mut stream = connect_and_auth(
+        target,
+        auth_key,
+        SessionMode::FilePut,
+        remote_path.to_string(),
+        timeout_secs,
+        debug,
+    )?;
+
+    write_frame(&mut stream, &Frame::FileMeta(size))
+        .map_err(|e| format!("failed to send file metadata: {e}"))?;
+
+    let mut hasher = Blake2b::<U32>::new();
+    let mut buf = vec![0u8; FILE_CHUNK_SIZE];
+    let mut sent: u64 = 0;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("failed to read '{local_path}': {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        write_frame(&mut stream, &Frame::Data(buf[..n].to_vec()))
+            .map_err(|e| format!("failed to send chunk: {e}"))?;
+        sent += n as u64;
+    }
+
+    let digest = hasher.finalize();
+    let mut hash = [0u8; 32];
+    hash.copy_from_slice(&digest);
+    write_frame(&mut stream, &Frame::FileDone(hash))
+        .map_err(|e| format!("failed to send FILE_DONE: {e}"))?;
+
+    match read_frame(&mut stream).map_err(|e| format!("failed to read upload verdict: {e}"))? {
+        Frame::FileOk => {
+            println!(
+                "uploaded {local_path} -> {remote_path} ({sent} bytes, blake2b={})",
+                hex_prefix(&hash)
+            );
+            Ok(())
+        }
+        Frame::FileErr(msg) => Err(format!("remote upload error: {msg}")),
+        other => Err(format!("unexpected upload verdict: {other:?}")),
+    }
+}
+
+/// Download `remote_path` to `local_path` with streaming 32KB chunks, BLAKE2b-256 verification, and atomic rename.
+pub fn run_file_get(
+    target: &str,
+    auth_key: Key,
+    remote_path: &str,
+    local_path: &str,
+    timeout_secs: Option<u64>,
+    debug: bool,
+) -> Result<(), String> {
+    let dest = Path::new(local_path);
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
+        }
+    }
+
+    let mut stream = connect_and_auth(
+        target,
+        auth_key,
+        SessionMode::FileGet,
+        remote_path.to_string(),
+        timeout_secs,
+        debug,
+    )?;
+
+    let expected_size = match read_frame(&mut stream)
+        .map_err(|e| format!("failed to read file metadata: {e}"))?
+    {
+        Frame::FileMeta(sz) => sz,
+        Frame::FileErr(msg) => return Err(format!("remote error: {msg}")),
+        other => return Err(format!("unexpected response: {other:?}")),
+    };
+
+    let mut tmp_name = dest
+        .file_name()
+        .map(|s| s.to_os_string())
+        .unwrap_or_else(|| "file".into());
+    tmp_name.push(format!(".subtty.tmp.{}", std::process::id()));
+    let tmp_path: PathBuf = dest.with_file_name(tmp_name);
+
+    let mut file = File::create(&tmp_path)
+        .map_err(|e| format!("failed to create temp file {}: {e}", tmp_path.display()))?;
+
+    let mut hasher = Blake2b::<U32>::new();
+    let mut received: u64 = 0;
+    let expected_hash = loop {
+        match read_frame(&mut stream) {
+            Ok(Frame::Data(chunk)) => {
+                if let Err(e) = file.write_all(&chunk) {
+                    drop(file);
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(format!("failed to write local file: {e}"));
+                }
+                hasher.update(&chunk);
+                received += chunk.len() as u64;
+            }
+            Ok(Frame::FileDone(h)) => break h,
+            Ok(Frame::FileErr(msg)) => {
+                drop(file);
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!("remote error: {msg}"));
+            }
+            Ok(other) => {
+                drop(file);
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!("unexpected frame during download: {other:?}"));
+            }
+            Err(e) => {
+                drop(file);
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!("download stream error: {e}"));
+            }
+        }
+    };
+
+    let _ = file.sync_all();
+    drop(file);
+
+    if received != expected_size {
+        let _ = fs::remove_file(&tmp_path);
+        let _ = write_frame(&mut stream, &Frame::FileErr("size mismatch".into()));
+        return Err(format!(
+            "download size mismatch: expected {expected_size}, got {received}"
+        ));
+    }
+
+    let actual = hasher.finalize();
+    if !bool::from(actual.as_slice().ct_eq(&expected_hash)) {
+        let _ = fs::remove_file(&tmp_path);
+        let _ = write_frame(&mut stream, &Frame::FileErr("checksum mismatch".into()));
+        return Err("download BLAKE2b-256 checksum mismatch".to_string());
+    }
+
+    #[cfg(windows)]
+    {
+        if dest.exists() {
+            let _ = fs::remove_file(dest);
+        }
+    }
+    fs::rename(&tmp_path, dest).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("failed to move temp file to '{local_path}': {e}")
+    })?;
+
+    let _ = write_frame(&mut stream, &Frame::FileOk);
+    println!(
+        "downloaded {remote_path} -> {local_path} ({received} bytes, blake2b={})",
+        hex_prefix(&expected_hash)
+    );
+    Ok(())
 }

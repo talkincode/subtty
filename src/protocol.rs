@@ -34,11 +34,19 @@ pub const MSG_RESIZE: u8 = 0x11;
 pub const MSG_EXIT: u8 = 0x12;
 pub const MSG_PING: u8 = 0x13;
 pub const MSG_PONG: u8 = 0x14;
+pub const MSG_FILE_META: u8 = 0x20;
+pub const MSG_FILE_DONE: u8 = 0x21;
+pub const MSG_FILE_OK: u8 = 0x22;
+pub const MSG_FILE_ERR: u8 = 0x23;
+
+pub const FILE_CHUNK_SIZE: usize = 32 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionMode {
     Interactive = 0,
     Exec = 1,
+    FilePut = 2,
+    FileGet = 3,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +69,10 @@ pub enum Frame {
     Exit(i32),
     Ping,
     Pong,
+    FileMeta(u64),
+    FileDone([u8; 32]),
+    FileOk,
+    FileErr(String),
 }
 
 pub fn generate_nonce() -> io::Result<[u8; 32]> {
@@ -110,6 +122,10 @@ pub fn write_frame<W: Write>(w: &mut W, frame: &Frame) -> io::Result<()> {
         Frame::Exit(code) => (MSG_EXIT, code.to_be_bytes().to_vec()),
         Frame::Ping => (MSG_PING, Vec::new()),
         Frame::Pong => (MSG_PONG, Vec::new()),
+        Frame::FileMeta(size) => (MSG_FILE_META, size.to_be_bytes().to_vec()),
+        Frame::FileDone(hash) => (MSG_FILE_DONE, hash.to_vec()),
+        Frame::FileOk => (MSG_FILE_OK, Vec::new()),
+        Frame::FileErr(msg) => (MSG_FILE_ERR, msg.as_bytes().to_vec()),
     };
 
     if payload.len() > MAX_FRAME_LEN {
@@ -163,6 +179,8 @@ pub fn read_frame<R: Read>(r: &mut R) -> io::Result<Frame> {
             let mode = match payload[32] {
                 0 => SessionMode::Interactive,
                 1 => SessionMode::Exec,
+                2 => SessionMode::FilePut,
+                3 => SessionMode::FileGet,
                 _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid mode")),
             };
             let cols = u16::from_be_bytes([payload[33], payload[34]]);
@@ -204,6 +222,25 @@ pub fn read_frame<R: Read>(r: &mut R) -> io::Result<Frame> {
         }
         MSG_PING => Ok(Frame::Ping),
         MSG_PONG => Ok(Frame::Pong),
+        MSG_FILE_META => {
+            if payload.len() != 8 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "bad file_meta len"));
+            }
+            let size = u64::from_be_bytes(payload.try_into().unwrap());
+            Ok(Frame::FileMeta(size))
+        }
+        MSG_FILE_DONE => {
+            if payload.len() != 32 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "bad file_done len"));
+            }
+            let mut hash = [0u8; 32];
+            hash.copy_from_slice(&payload);
+            Ok(Frame::FileDone(hash))
+        }
+        MSG_FILE_OK => Ok(Frame::FileOk),
+        MSG_FILE_ERR => Ok(Frame::FileErr(
+            String::from_utf8_lossy(&payload).into_owned(),
+        )),
         other => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("unknown frame type 0x{other:02x}"),

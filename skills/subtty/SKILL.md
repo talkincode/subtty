@@ -39,6 +39,22 @@ subtty exec 10.70.0.10:2222 --timeout 30 -- "Get-ChildItem C:\; ipconfig /all"
 - `subtty exec` exits with the remote command's exit code.
 - If neither `SUBTTY_TOKEN` nor `SUBTTY_PSK` is set in a non-TTY environment, `subtty exec` fails immediately with `error: empty secret`.
 
+## File transfer (`subtty put` / `subtty get`)
+
+Streams files in 32 KB chunks over the authenticated Subnetra Wire v1 TCP session with full-file BLAKE2b-256 verification and atomic temp-file replacement:
+
+```bash
+# Upload local file to remote Windows path
+subtty put 10.70.0.10:2222 ./app.zip "C:\deploy\app.zip" --timeout 60
+
+# Download remote Windows file to local path
+subtty get 10.70.0.10:2222 "C:\logs\service.log" ./service.log --timeout 60
+
+# With SUBTTY_TARGET set in env (2 positional args)
+subtty put ./config.json "C:\deploy\config.json"
+subtty get "C:\logs\service.log" ./service.log
+```
+
 ## Windows host setup reference
 
 ```powershell

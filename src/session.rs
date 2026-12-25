@@ -2,13 +2,18 @@
 
 use crate::netstack::ChannelStream;
 use crate::protocol::{
-    generate_nonce, read_frame, verify_auth_proof, write_frame, Frame, SessionMode,
+    generate_nonce, read_frame, verify_auth_proof, write_frame, Frame, SessionMode, FILE_CHUNK_SIZE,
 };
 use crate::pty::PtyProcess;
 use crate::wire::Key;
+use blake2::digest::{consts::U32, Digest};
+use blake2::Blake2b;
+use std::fs::{self, File};
 use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use subtle::ConstantTimeEq;
 
 /// Handle one accepted TCP session:
 ///   1. Send 32-byte CSPRNG challenge
@@ -72,9 +77,22 @@ pub fn handle_channel_session(
         return;
     }
 
+    match req.mode {
+        SessionMode::FilePut => {
+            handle_file_put(&mut stream, &req.command, &peer, debug);
+            return;
+        }
+        SessionMode::FileGet => {
+            handle_file_get(&mut stream, &req.command, &peer, debug);
+            return;
+        }
+        SessionMode::Interactive | SessionMode::Exec => {}
+    }
+
     let cmd_opt = match req.mode {
         SessionMode::Interactive => None,
         SessionMode::Exec => Some(req.command.as_str()),
+        SessionMode::FilePut | SessionMode::FileGet => unreachable!(),
     };
 
     if debug {
@@ -172,5 +190,211 @@ pub fn handle_channel_session(
     drop(resizer);
     if let Ok(mut h) = exit_thread.join() {
         h.kill();
+    }
+}
+
+fn temp_path_for(dest: &Path) -> PathBuf {
+    let mut name = dest
+        .file_name()
+        .map(|s| s.to_os_string())
+        .unwrap_or_else(|| "file".into());
+    name.push(format!(".subtty.tmp.{}", std::process::id()));
+    dest.with_file_name(name)
+}
+
+fn atomic_replace(tmp: &Path, dest: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        if dest.exists() {
+            let _ = fs::remove_file(dest);
+        }
+    }
+    fs::rename(tmp, dest)
+}
+
+fn handle_file_put(stream: &mut ChannelStream, remote_path: &str, peer: &str, debug: bool) {
+    if remote_path.trim().is_empty() {
+        let _ = write_frame(stream, &Frame::FileErr("empty remote path".into()));
+        return;
+    }
+    let dest = Path::new(remote_path);
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Err(e) = fs::create_dir_all(parent) {
+                let _ = write_frame(
+                    stream,
+                    &Frame::FileErr(format!("create_dir_all failed: {e}")),
+                );
+                return;
+            }
+        }
+    }
+
+    let expected_size = match read_frame(stream) {
+        Ok(Frame::FileMeta(sz)) => sz,
+        Ok(other) => {
+            let _ = write_frame(
+                stream,
+                &Frame::FileErr(format!("expected FILE_META, got {other:?}")),
+            );
+            return;
+        }
+        Err(e) => {
+            if debug {
+                eprintln!("[DEBUG] [{peer}] put read meta failed: {e}");
+            }
+            return;
+        }
+    };
+
+    if debug {
+        eprintln!("[INFO] [{peer}] file put -> {remote_path} ({expected_size} bytes)");
+    }
+
+    let tmp_path = temp_path_for(dest);
+    let mut file = match File::create(&tmp_path) {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = write_frame(
+                stream,
+                &Frame::FileErr(format!("failed to create temp file: {e}")),
+            );
+            return;
+        }
+    };
+
+    let mut hasher = Blake2b::<U32>::new();
+    let mut written: u64 = 0;
+
+    let expected_hash = loop {
+        match read_frame(stream) {
+            Ok(Frame::Data(chunk)) => {
+                if let Err(e) = file.write_all(&chunk) {
+                    drop(file);
+                    let _ = fs::remove_file(&tmp_path);
+                    let _ = write_frame(stream, &Frame::FileErr(format!("write failed: {e}")));
+                    return;
+                }
+                hasher.update(&chunk);
+                written += chunk.len() as u64;
+            }
+            Ok(Frame::FileDone(h)) => break h,
+            Ok(other) => {
+                drop(file);
+                let _ = fs::remove_file(&tmp_path);
+                let _ = write_frame(
+                    stream,
+                    &Frame::FileErr(format!("unexpected frame during put: {other:?}")),
+                );
+                return;
+            }
+            Err(e) => {
+                drop(file);
+                let _ = fs::remove_file(&tmp_path);
+                if debug {
+                    eprintln!("[DEBUG] [{peer}] put stream error: {e}");
+                }
+                return;
+            }
+        }
+    };
+
+    if let Err(e) = file.sync_all() {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        let _ = write_frame(stream, &Frame::FileErr(format!("sync failed: {e}")));
+        return;
+    }
+    drop(file);
+
+    if written != expected_size {
+        let _ = fs::remove_file(&tmp_path);
+        let _ = write_frame(
+            stream,
+            &Frame::FileErr(format!(
+                "size mismatch: expected {expected_size}, got {written}"
+            )),
+        );
+        return;
+    }
+
+    let actual = hasher.finalize();
+    if !bool::from(actual.as_slice().ct_eq(&expected_hash)) {
+        let _ = fs::remove_file(&tmp_path);
+        let _ = write_frame(stream, &Frame::FileErr("BLAKE2b-256 checksum mismatch".into()));
+        return;
+    }
+
+    if let Err(e) = atomic_replace(&tmp_path, dest) {
+        let _ = fs::remove_file(&tmp_path);
+        let _ = write_frame(stream, &Frame::FileErr(format!("rename failed: {e}")));
+        return;
+    }
+
+    let _ = write_frame(stream, &Frame::FileOk);
+    if debug {
+        eprintln!("[INFO] [{peer}] file put complete -> {remote_path} ({written} bytes verified)");
+    }
+}
+
+fn handle_file_get(stream: &mut ChannelStream, remote_path: &str, peer: &str, debug: bool) {
+    if remote_path.trim().is_empty() {
+        let _ = write_frame(stream, &Frame::FileErr("empty remote path".into()));
+        return;
+    }
+    let mut file = match File::open(remote_path) {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = write_frame(
+                stream,
+                &Frame::FileErr(format!("failed to open '{remote_path}': {e}")),
+            );
+            return;
+        }
+    };
+    let size = match file.metadata() {
+        Ok(m) => m.len(),
+        Err(e) => {
+            let _ = write_frame(stream, &Frame::FileErr(format!("metadata failed: {e}")));
+            return;
+        }
+    };
+
+    if debug {
+        eprintln!("[INFO] [{peer}] file get <- {remote_path} ({size} bytes)");
+    }
+
+    if write_frame(stream, &Frame::FileMeta(size)).is_err() {
+        return;
+    }
+
+    let mut hasher = Blake2b::<U32>::new();
+    let mut buf = vec![0u8; FILE_CHUNK_SIZE];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+                if write_frame(stream, &Frame::Data(buf[..n].to_vec())).is_err() {
+                    return;
+                }
+            }
+            Err(e) => {
+                let _ = write_frame(stream, &Frame::FileErr(format!("read failed: {e}")));
+                return;
+            }
+        }
+    }
+
+    let digest = hasher.finalize();
+    let mut hash = [0u8; 32];
+    hash.copy_from_slice(&digest);
+    if write_frame(stream, &Frame::FileDone(hash)).is_err() {
+        return;
+    }
+
+    let _ = read_frame(stream);
+    if debug {
+        eprintln!("[INFO] [{peer}] file get complete <- {remote_path} ({size} bytes)");
     }
 }

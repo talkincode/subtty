@@ -49,6 +49,10 @@ subtty exec --timeout 30 -- "whoami; hostname"
 
 # Interactive shell (full PTY)
 subtty connect
+
+# Upload / download files (32 KB streaming chunks + BLAKE2b-256 verification)
+subtty put ./app.zip "C:\deploy\app.zip"
+subtty get "C:\logs\service.log" ./service.log
 ```
 
 ### 3. Install as a Windows Service (Administrator)
