@@ -1,21 +1,21 @@
 class Subtty < Formula
   desc "Ultra-lightweight Windows remote CLI & ConPTY agent over Subnetra Wire v1"
   homepage "https://github.com/talkincode/subtty"
-  version "0.1.2"
+  version "0.1.3"
   license "MIT"
 
   on_macos do
-    url "https://github.com/talkincode/subtty/releases/download/v0.1.2/subtty-v0.1.2-darwin-arm64.tar.gz"
-    sha256 "b67ffde6429ef5f0bd455e5dca6bd6938a5ec2aae8d81664ee2a4923e4c5149e"
+    url "https://github.com/talkincode/subtty/releases/download/v0.1.3/subtty-v0.1.3-darwin-arm64.tar.gz"
+    sha256 "9295855c6fc53c5c81be6fc67bbd939a34ea976bc7bdf18c8dd1543e1305737a"
   end
 
   on_linux do
     if Hardware::CPU.arm?
-      url "https://github.com/talkincode/subtty/releases/download/v0.1.2/subtty-v0.1.2-linux-arm64.tar.gz"
-      sha256 "f6ac115b7687ac8088d4a999c2f53f024f893361cba83245747bc39dd15f1aef"
+      url "https://github.com/talkincode/subtty/releases/download/v0.1.3/subtty-v0.1.3-linux-arm64.tar.gz"
+      sha256 "03da912746cb246e04769dd86fa909ab63bb660cfd63712b8f7dc3e3b8587d8c"
     else
-      url "https://github.com/talkincode/subtty/releases/download/v0.1.2/subtty-v0.1.2-linux-amd64.tar.gz"
-      sha256 "71b68cc45e097f5b5743825d68438b0bb4883002c18a152043718713f71d4c0c"
+      url "https://github.com/talkincode/subtty/releases/download/v0.1.3/subtty-v0.1.3-linux-amd64.tar.gz"
+      sha256 "944acd068d93036cbd0edff70bf1fb9cb302d5379469742d33237974c95975fc"
     end
   end
 

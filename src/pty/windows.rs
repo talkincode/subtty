@@ -5,7 +5,7 @@
 //! Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so disconnecting or
 //! stopping the service cleanly terminates the entire child process tree.
 
-use super::{PtyHandle, PtyResizer, SpawnedPty};
+use super::{encode_powershell_command, PtyHandle, PtyResizer, SpawnedPty};
 use std::ffi::OsStr;
 use std::io::{self, Read, Write};
 use std::os::windows::ffi::OsStrExt;
@@ -72,8 +72,8 @@ impl Read for PipeReader {
         };
         if ok == 0 {
             let err = unsafe { GetLastError() };
-            // ERROR_BROKEN_PIPE (109) = clean EOF when process exits
-            if err == 109 {
+            // ERROR_BROKEN_PIPE (109) / ERROR_PIPE_NOT_CONNECTED (233) = clean EOF
+            if err == 109 || err == 233 {
                 return Ok(0);
             }
             return Err(io::Error::from_raw_os_error(err as i32));
@@ -234,10 +234,14 @@ impl PtyProcess {
 
             let cmdline_str = match command {
                 Some(cmd) if !cmd.is_empty() => {
-                    if shell.to_ascii_lowercase().contains("powershell")
-                        || shell.to_ascii_lowercase().contains("pwsh")
-                    {
-                        format!("{shell} -NoLogo -Command {cmd}")
+                    let lower = shell.to_ascii_lowercase();
+                    if lower.contains("powershell") || lower.contains("pwsh") {
+                        // Use UTF-16LE Base64 -EncodedCommand so Windows CreateProcessW /
+                        // CommandLineToArgvW never strips bare double quotes or mangles escaping.
+                        format!("{shell} -NoLogo -EncodedCommand {}", encode_powershell_command(cmd))
+                    } else if lower.contains("cmd") {
+                        // /S strips only the single outer pair of quotes and preserves inner quotes.
+                        format!("{shell} /S /C \"{cmd}\"")
                     } else {
                         format!("{shell} /C {cmd}")
                     }
@@ -313,6 +317,14 @@ impl PtyHandle for PtyProcess {
             }
             let mut code: u32 = 0;
             GetExitCodeProcess(self.process, &mut code);
+            // Close the pseudo-console immediately after the main shell process exits so
+            // conhost.exe flushes remaining output and closes pty_out_write, letting the
+            // output reader thread receive EOF instead of blocking until --timeout.
+            if let Ok(mut guard) = self.hpc.lock() {
+                if let Some(h) = guard.take() {
+                    ClosePseudoConsole(h);
+                }
+            }
             Ok(code as i32)
         }
     }
