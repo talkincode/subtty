@@ -27,14 +27,28 @@ When `--psk` is omitted, `subtty` prompts in the console:
 
 You can also pass `--psk <64-hex>`, set `SUBTTY_PSK`, or load a Subnetra-compatible `--config config.json`.
 
-### 2. Connect from macOS / Linux / Windows on the same Subnetra mesh
+### 2. Install client (macOS / Linux via Homebrew) & built-in Agent Skill
 
 ```bash
-# Interactive shell (full PTY)
-subtty connect 10.70.0.10:2222 --psk <64-hex>
+# Install via talkincode Homebrew tap (for private repo, ensure HOMEBREW_GITHUB_API_TOKEN or `gh auth login` is active)
+brew install talkincode/tap/subtty
+
+# Install the built-in Agent SKILL.md to ~/.agents/skills/subtty/SKILL.md
+subtty skill install
+```
+
+### 3. Connect or execute remotely (env-injected secrets for Agents)
+
+```bash
+# Inject secret via env (never expose plaintext PSK/token in CLI args)
+export SUBTTY_PSK="<64-hex>"
+export SUBTTY_TARGET="10.70.0.10:2222"
 
 # Single command execution (returns remote exit code)
-subtty exec 10.70.0.10:2222 --psk <64-hex> -- "whoami && hostname"
+subtty exec --timeout 30 -- "whoami; hostname"
+
+# Interactive shell (full PTY)
+subtty connect
 ```
 
 ### 3. Install as a Windows Service (Administrator)

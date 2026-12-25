@@ -17,6 +17,8 @@ use subtty::wire::{
     current_boot_epoch, derive_default_auth_key, derive_token_auth_key, parse_psk_hex, WireLink,
 };
 
+const EMBEDDED_SKILL_MD: &str = include_str!("../skills/subtty/SKILL.md");
+
 fn print_usage() {
     eprintln!(
         r#"subtty {} — Ultra-lightweight Windows remote CLI & ConPTY agent over Subnetra Wire v1
@@ -24,9 +26,10 @@ fn print_usage() {
 USAGE:
   subtty [agent] [AGENT OPTIONS]            Start the remote CLI agent (no config file required)
   subtty service <ACTION> [OPTIONS]         Install/manage Windows Service
-  subtty connect <IP:PORT> [CLIENT OPTIONS] Open an interactive remote terminal
-  subtty exec <IP:PORT> [CLIENT OPTIONS] -- <CMD...>
+  subtty connect [IP:PORT] [CLIENT OPTIONS] Open an interactive remote terminal
+  subtty exec [IP:PORT] [CLIENT OPTIONS] -- <CMD...>
                                             Execute a single remote command
+  subtty skill <install|print> [--dir PATH] Install or print the built-in Agent SKILL.md
 
 AGENT OPTIONS (parameterized, no config file required):
   --hub <IP:PORT>          Subnetra hub UDP endpoint (required unless in --config)
@@ -53,9 +56,10 @@ SERVICE ACTIONS:
   subtty service stop [--name subtty]
   subtty service status [--name subtty]
 
-CLIENT OPTIONS:
-  --psk <64-HEX>           Agent PSK (if agent uses default PSK-derived auth)
-  --token <SECRET>         Agent auth token (if agent uses --token)
+CLIENT OPTIONS (prefer SUBTTY_PSK / SUBTTY_TOKEN / SUBTTY_TARGET env vars for agents):
+  --psk <64-HEX>           Agent PSK (or set SUBTTY_PSK env var)
+  --token <SECRET>         Agent auth token (or set SUBTTY_TOKEN env var)
+  --timeout <SECS>         Read/write timeout in seconds (recommended for `exec`)
   --debug                  Echo client debug logs
 "#,
         env!("CARGO_PKG_VERSION")
@@ -234,18 +238,62 @@ fn cmd_service(args: &[String]) -> Result<(), String> {
     }
 }
 
-fn cmd_client(args: &[String], mode: SessionMode) -> Result<i32, String> {
-    if args.is_empty() {
-        return Err("missing target <IP:PORT>".to_string());
+fn cmd_skill(args: &[String]) -> Result<(), String> {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("install");
+    match sub {
+        "print" => {
+            print!("{EMBEDDED_SKILL_MD}");
+            Ok(())
+        }
+        "install" => {
+            let mut dir_opt: Option<PathBuf> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--dir" | "-d" => {
+                        i += 1;
+                        let v = args
+                            .get(i)
+                            .ok_or_else(|| "missing value for --dir".to_string())?;
+                        dir_opt = Some(PathBuf::from(v));
+                    }
+                    other => return Err(format!("unknown skill option '{other}'")),
+                }
+                i += 1;
+            }
+            let target_dir = match dir_opt {
+                Some(d) => d,
+                None => {
+                    let home = env::var("HOME")
+                        .or_else(|_| env::var("USERPROFILE"))
+                        .map_err(|_| "cannot determine HOME/USERPROFILE; pass --dir".to_string())?;
+                    PathBuf::from(home).join(".agents").join("skills").join("subtty")
+                }
+            };
+            std::fs::create_dir_all(&target_dir)
+                .map_err(|e| format!("failed to create {}: {e}", target_dir.display()))?;
+            let skill_path = target_dir.join("SKILL.md");
+            std::fs::write(&skill_path, EMBEDDED_SKILL_MD)
+                .map_err(|e| format!("failed to write {}: {e}", skill_path.display()))?;
+            println!("Installed subtty skill to {}", skill_path.display());
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown skill subcommand '{other}' (expected install|print)"
+        )),
     }
-    let target = args[0].clone();
+}
+
+fn cmd_client(args: &[String], mode: SessionMode) -> Result<i32, String> {
+    let mut target_opt: Option<String> = None;
     let mut psk_opt: Option<String> = None;
     let mut token_opt: Option<String> = None;
+    let mut timeout_secs: Option<u64> = None;
     let mut debug = false;
     let mut cmd_parts: Vec<String> = Vec::new();
     let mut in_cmd = false;
 
-    let mut i = 1;
+    let mut i = 0;
     while i < args.len() {
         if in_cmd {
             cmd_parts.push(args[i].clone());
@@ -272,7 +320,20 @@ fn cmd_client(args: &[String], mode: SessionMode) -> Result<i32, String> {
                         .ok_or_else(|| "missing value for --token".to_string())?,
                 );
             }
+            "--timeout" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --timeout".to_string())?;
+                timeout_secs = Some(
+                    v.parse()
+                        .map_err(|_| format!("invalid --timeout '{v}'"))?,
+                );
+            }
             "--debug" | "-d" => debug = true,
+            other if target_opt.is_none() && !other.starts_with('-') => {
+                target_opt = Some(other.to_string());
+            }
             other if mode == SessionMode::Exec => {
                 cmd_parts.push(other.to_string());
             }
@@ -280,6 +341,10 @@ fn cmd_client(args: &[String], mode: SessionMode) -> Result<i32, String> {
         }
         i += 1;
     }
+
+    let target = target_opt
+        .or_else(|| env::var("SUBTTY_TARGET").ok().filter(|s| !s.is_empty()))
+        .ok_or_else(|| "missing target <IP:PORT> (or set SUBTTY_TARGET env var)".to_string())?;
 
     let command = cmd_parts.join(" ");
     if mode == SessionMode::Exec && command.is_empty() {
@@ -309,7 +374,7 @@ fn cmd_client(args: &[String], mode: SessionMode) -> Result<i32, String> {
         }
     };
 
-    run_client(&target, auth_key, mode, command, debug)
+    run_client(&target, auth_key, mode, command, timeout_secs, debug)
 }
 
 fn main() -> ExitCode {
@@ -328,6 +393,7 @@ fn main() -> ExitCode {
         "service" => cmd_service(&args[1..]).map(|()| 0),
         "connect" => cmd_client(&args[1..], SessionMode::Interactive),
         "exec" => cmd_client(&args[1..], SessionMode::Exec),
+        "skill" => cmd_skill(&args[1..]).map(|()| 0),
         s if s.starts_with('-') => cmd_agent(&args).map(|()| 0),
         other => Err(format!("unknown command '{other}' (run `subtty --help`)")),
     };

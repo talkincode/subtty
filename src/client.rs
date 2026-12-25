@@ -21,14 +21,20 @@ pub fn run_client(
     auth_key: Key,
     mode: SessionMode,
     command: String,
+    timeout_secs: Option<u64>,
     debug: bool,
 ) -> Result<i32, String> {
     if debug {
-        eprintln!("[DEBUG] connecting to {target} (mode={mode:?})...");
+        eprintln!("[DEBUG] connecting to {target} (mode={mode:?}, timeout={timeout_secs:?})...");
     }
     let mut stream =
         TcpStream::connect(target).map_err(|e| format!("failed to connect to {target}: {e}"))?;
     let _ = stream.set_nodelay(true);
+    if let Some(secs) = timeout_secs {
+        let d = Some(Duration::from_secs(secs.max(1)));
+        let _ = stream.set_read_timeout(d);
+        let _ = stream.set_write_timeout(d);
+    }
 
     // 1. Receive challenge
     let nonce = match read_frame(&mut stream)
@@ -143,7 +149,13 @@ pub fn run_client(
                 }
             }
             Ok(_) => {}
-            Err(_) => break,
+            Err(e) => {
+                if e.kind() == io::ErrorKind::TimedOut || e.kind() == io::ErrorKind::WouldBlock {
+                    done.store(true, Ordering::Relaxed);
+                    return Err(format!("command timed out after {}s", timeout_secs.unwrap_or(0)));
+                }
+                break;
+            }
         }
     }
 
