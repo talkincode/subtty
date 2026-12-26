@@ -163,6 +163,13 @@ pub enum IngressPacket {
     Keepalive,
 }
 
+/// Decoded ingress classification for allocation-reusing decode paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IngressKind {
+    Data,
+    Keepalive,
+}
+
 /// Stateful Wire v1 spoke link session (spoke <-> hub).
 pub struct WireLink {
     pub local_id: u16,
@@ -218,8 +225,8 @@ impl WireLink {
         self.rx_epoch
     }
 
-    /// Encode an inner IPv4 packet into a Wire v1 UDP datagram.
-    pub fn encode_data(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    /// Encode an inner IPv4 packet into a Wire v1 UDP datagram, reusing `out`'s buffer.
+    pub fn encode_data_into(&mut self, plaintext: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
         if plaintext.len() > MAX_PLAINTEXT {
             return Err(format!(
                 "plaintext {} exceeds MAX_PLAINTEXT {}",
@@ -227,20 +234,34 @@ impl WireLink {
                 MAX_PLAINTEXT
             ));
         }
-        self.encode_framed(0, plaintext)
+        self.encode_framed_into(0, plaintext, out)
+    }
+
+    /// Encode an inner IPv4 packet into a Wire v1 UDP datagram.
+    pub fn encode_data(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, String> {
+        let mut out = Vec::with_capacity(HEADER_LEN + plaintext.len() + TAG_LEN);
+        self.encode_data_into(plaintext, &mut out)?;
+        Ok(out)
     }
 
     /// Encode a one-way 36-byte NAT keepalive datagram.
     pub fn encode_keepalive(&mut self) -> Result<Vec<u8>, String> {
-        self.encode_framed(FLAG_KEEPALIVE, &[])
+        let mut out = Vec::with_capacity(HEADER_LEN + TAG_LEN);
+        self.encode_framed_into(FLAG_KEEPALIVE, &[], &mut out)?;
+        Ok(out)
     }
 
-    fn encode_framed(&mut self, flags: u8, plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    fn encode_framed_into(
+        &mut self,
+        flags: u8,
+        plaintext: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), String> {
         self.tx_seq = self
             .tx_seq
             .checked_add(1)
             .ok_or_else(|| "tx sequence counter exhausted".to_string())?;
-        let out = encode_datagram_raw(
+        encode_datagram_raw_into(
             &self.tx_link_key,
             &self.tx_session_key,
             self.local_id,
@@ -249,13 +270,20 @@ impl WireLink {
             flags,
             plaintext,
             self.obfuscate,
+            out,
         );
-        Ok(out)
+        Ok(())
     }
 
-    /// Authenticate and decrypt an incoming UDP datagram from the hub.
-    /// Returns `None` (silent drop) on any invalid/forged/replayed/stale packet.
-    pub fn decode_ingress(&mut self, datagram: &[u8]) -> Option<IngressPacket> {
+    /// Authenticate and decrypt an incoming UDP datagram from the hub, reusing `out`'s buffer.
+    /// On `Some(IngressKind::Data)`, `out` holds the decrypted plaintext.
+    /// On `Some(IngressKind::Keepalive)` or `None`, `out` is cleared.
+    pub fn decode_ingress_into(
+        &mut self,
+        datagram: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Option<IngressKind> {
+        out.clear();
         if datagram.len() < HEADER_LEN + TAG_LEN || datagram.len() > MAX_WIRE {
             return None;
         }
@@ -268,8 +296,8 @@ impl WireLink {
 
         if self.obfuscate {
             let pad = header_mask(&self.rx_link_key, &tag_bytes);
-            for i in 0..HEADER_LEN {
-                header[i] ^= pad[i];
+            for (dst, mask) in header.iter_mut().zip(pad.iter()) {
+                *dst ^= *mask;
             }
         }
 
@@ -308,12 +336,20 @@ impl WireLink {
         };
 
         // §5 step 4: AEAD decrypt & authenticate BEFORE mutating any state
-        let mut body = datagram[HEADER_LEN..tag_start].to_vec();
+        let body_len = tag_start - HEADER_LEN;
+        if body_len > 0 {
+            out.reserve(body_len);
+            out.extend_from_slice(&datagram[HEADER_LEN..tag_start]);
+        }
         let cipher = ChaCha20Poly1305::new((&candidate_skey).into());
         let nonce_bytes = make_nonce(seq);
         let nonce = Nonce::from_slice(&nonce_bytes);
         let tag = Tag::from_slice(&tag_bytes);
-        if cipher.decrypt_in_place_detached(nonce, b"", &mut body, tag).is_err() {
+        if cipher
+            .decrypt_in_place_detached(nonce, b"", out, tag)
+            .is_err()
+        {
+            out.clear();
             return None;
         }
 
@@ -326,14 +362,68 @@ impl WireLink {
 
         // §5 step 6: anti-replay
         if !self.rx_window.check_and_update(seq) {
+            out.clear();
             return None;
         }
 
         // §5 step 6a: keepalive short-circuit
         if is_keepalive {
-            Some(IngressPacket::Keepalive)
+            out.clear();
+            Some(IngressKind::Keepalive)
         } else {
-            Some(IngressPacket::Data(body))
+            Some(IngressKind::Data)
+        }
+    }
+
+    /// Authenticate and decrypt an incoming UDP datagram from the hub.
+    /// Returns `None` (silent drop) on any invalid/forged/replayed/stale packet.
+    pub fn decode_ingress(&mut self, datagram: &[u8]) -> Option<IngressPacket> {
+        let mut body = Vec::new();
+        match self.decode_ingress_into(datagram, &mut body)? {
+            IngressKind::Keepalive => Some(IngressPacket::Keepalive),
+            IngressKind::Data => Some(IngressPacket::Data(body)),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_datagram_raw_into(
+    link_key: &Key,
+    session_key: &Key,
+    key_id: u16,
+    epoch: u64,
+    seq: u64,
+    flags: u8,
+    plaintext: &[u8],
+    obfuscate: bool,
+    out: &mut Vec<u8>,
+) {
+    let total_len = HEADER_LEN + plaintext.len() + TAG_LEN;
+    out.clear();
+    out.reserve(total_len);
+    out.push(WIRE_VERSION);
+    out.push(flags);
+    out.extend_from_slice(&key_id.to_le_bytes());
+    out.extend_from_slice(&epoch.to_le_bytes());
+    out.extend_from_slice(&seq.to_le_bytes());
+    out.extend_from_slice(plaintext);
+
+    let cipher = ChaCha20Poly1305::new(session_key.into());
+    let nonce_bytes = make_nonce(seq);
+    let nonce = Nonce::from_slice(&nonce_bytes);
+    let body_end = HEADER_LEN + plaintext.len();
+    let tag = cipher
+        .encrypt_in_place_detached(nonce, b"", &mut out[HEADER_LEN..body_end])
+        .expect("ChaCha20-Poly1305 seal cannot fail");
+
+    out.extend_from_slice(tag.as_slice());
+
+    if obfuscate {
+        let mut tag_arr = [0u8; TAG_LEN];
+        tag_arr.copy_from_slice(tag.as_slice());
+        let pad = header_mask(link_key, &tag_arr);
+        for (dst, mask) in out[..HEADER_LEN].iter_mut().zip(pad.iter()) {
+            *dst ^= *mask;
         }
     }
 }
@@ -350,31 +440,17 @@ pub fn encode_datagram_raw(
     obfuscate: bool,
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(HEADER_LEN + plaintext.len() + TAG_LEN);
-    out.push(WIRE_VERSION);
-    out.push(flags);
-    out.extend_from_slice(&key_id.to_le_bytes());
-    out.extend_from_slice(&epoch.to_le_bytes());
-    out.extend_from_slice(&seq.to_le_bytes());
-
-    let mut body = plaintext.to_vec();
-    let cipher = ChaCha20Poly1305::new(session_key.into());
-    let nonce_bytes = make_nonce(seq);
-    let nonce = Nonce::from_slice(&nonce_bytes);
-    let tag = cipher
-        .encrypt_in_place_detached(nonce, b"", &mut body)
-        .expect("ChaCha20-Poly1305 seal cannot fail");
-
-    out.extend_from_slice(&body);
-    out.extend_from_slice(tag.as_slice());
-
-    if obfuscate {
-        let mut tag_arr = [0u8; TAG_LEN];
-        tag_arr.copy_from_slice(tag.as_slice());
-        let pad = header_mask(link_key, &tag_arr);
-        for i in 0..HEADER_LEN {
-            out[i] ^= pad[i];
-        }
-    }
+    encode_datagram_raw_into(
+        link_key,
+        session_key,
+        key_id,
+        epoch,
+        seq,
+        flags,
+        plaintext,
+        obfuscate,
+        &mut out,
+    );
     out
 }
 
@@ -550,5 +626,37 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn encode_and_decode_into_reuse_buffers() {
+        let psk = [0x42u8; 32];
+        let mut tx = WireLink::new(&psk, 10, 1, true, MIN_EPOCH_NS).unwrap();
+        let mut rx = WireLink::new(&psk, 1, 10, true, MIN_EPOCH_NS).unwrap();
+
+        let mut dg_buf = Vec::with_capacity(MAX_WIRE);
+        let dg_ptr = dg_buf.as_ptr();
+        let mut pt_buf = Vec::with_capacity(MAX_PLAINTEXT);
+        let pt_ptr = pt_buf.as_ptr();
+
+        for i in 0u8..8 {
+            let payload = vec![i.wrapping_mul(17); 256 + (i as usize) * 32];
+            tx.encode_data_into(&payload, &mut dg_buf).unwrap();
+            assert_eq!(dg_buf.as_ptr(), dg_ptr, "tx scratch buffer should not reallocate");
+            let kind = rx.decode_ingress_into(&dg_buf, &mut pt_buf);
+            assert_eq!(kind, Some(IngressKind::Data));
+            assert_eq!(pt_buf, payload);
+            assert_eq!(pt_buf.as_ptr(), pt_ptr, "rx scratch buffer should not reallocate");
+        }
+
+        // Replaying the last datagram must fail and clear `pt_buf`
+        assert_eq!(rx.decode_ingress_into(&dg_buf, &mut pt_buf), None);
+        assert!(pt_buf.is_empty());
+
+        // Keepalive must return Keepalive with empty `pt_buf`
+        let ka = tx.encode_keepalive().unwrap();
+        pt_buf.extend_from_slice(b"stale");
+        assert_eq!(rx.decode_ingress_into(&ka, &mut pt_buf), Some(IngressKind::Keepalive));
+        assert!(pt_buf.is_empty());
     }
 }

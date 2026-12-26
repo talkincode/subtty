@@ -5,7 +5,7 @@
 //! `smoltcp`'s IP interface, and accepted TCP connections on `listen_port` are
 //! handed off as bidirectional `ChannelStream`s to session worker threads.
 
-use crate::wire::{IngressPacket, WireLink, MAX_WIRE};
+use crate::wire::{IngressKind, WireLink, MAX_PLAINTEXT, MAX_WIRE};
 use smoltcp::iface::{Config as IfaceConfig, Interface, PollResult, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp::{Socket as TcpSocket, SocketBuffer as TcpSocketBuffer, State as TcpState};
@@ -20,8 +20,113 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const MAX_CONCURRENT_SESSIONS: usize = 8;
-const TCP_RX_BUF: usize = 65536;
-const TCP_TX_BUF: usize = 65536;
+const TCP_RX_BUF: usize = 262144;
+const TCP_TX_BUF: usize = 262144;
+const TCP_RECV_SCRATCH: usize = 32768;
+const UDP_SOCK_BUF: usize = 4 * 1024 * 1024;
+const UDP_SOCK_BUF_CANDIDATES: [i32; 4] = [
+    UDP_SOCK_BUF as i32,
+    2 * 1024 * 1024,
+    1024 * 1024,
+    512 * 1024,
+];
+const PACKET_POOL_LIMIT: usize = 64;
+
+/// Best-effort tuning of `SO_RCVBUF` and `SO_SNDBUF` toward 4 MiB so high-BDP
+/// bursts do not drop UDP packets inside the OS socket queue.
+/// Returns the kernel-reported `(SO_RCVBUF, SO_SNDBUF)` sizes in bytes when readable.
+pub fn tune_udp_socket(udp: &UdpSocket) -> (Option<usize>, Option<usize>) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+
+        let fd = udp.as_raw_fd();
+        let tune_one = |opt: libc::c_int| -> Option<usize> {
+            for &size in &UDP_SOCK_BUF_CANDIDATES {
+                let val: libc::c_int = size;
+                let rc = unsafe {
+                    libc::setsockopt(
+                        fd,
+                        libc::SOL_SOCKET,
+                        opt,
+                        (&val as *const libc::c_int).cast::<libc::c_void>(),
+                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                    )
+                };
+                if rc == 0 {
+                    break;
+                }
+            }
+            let mut actual: libc::c_int = 0;
+            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            let rc = unsafe {
+                libc::getsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    opt,
+                    (&mut actual as *mut libc::c_int).cast::<libc::c_void>(),
+                    &mut len,
+                )
+            };
+            if rc == 0 && actual > 0 {
+                Some(actual as usize)
+            } else {
+                None
+            }
+        };
+        (tune_one(libc::SO_RCVBUF), tune_one(libc::SO_SNDBUF))
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{
+            getsockopt, setsockopt, SOCKET, SOL_SOCKET, SO_RCVBUF, SO_SNDBUF,
+        };
+
+        let sock = udp.as_raw_socket() as SOCKET;
+        let tune_one = |opt: i32| -> Option<usize> {
+            for &size in &UDP_SOCK_BUF_CANDIDATES {
+                let val: i32 = size;
+                let rc = unsafe {
+                    setsockopt(
+                        sock,
+                        SOL_SOCKET,
+                        opt,
+                        (&val as *const i32).cast::<u8>(),
+                        std::mem::size_of::<i32>() as i32,
+                    )
+                };
+                if rc == 0 {
+                    break;
+                }
+            }
+            let mut actual: i32 = 0;
+            let mut len = std::mem::size_of::<i32>() as i32;
+            let rc = unsafe {
+                getsockopt(
+                    sock,
+                    SOL_SOCKET,
+                    opt,
+                    (&mut actual as *mut i32).cast::<u8>(),
+                    &mut len,
+                )
+            };
+            if rc == 0 && actual > 0 {
+                Some(actual as usize)
+            } else {
+                None
+            }
+        };
+        (tune_one(SO_RCVBUF), tune_one(SO_SNDBUF))
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = udp;
+        (None, None)
+    }
+}
 
 /// Live counters for debug logging and status reporting.
 #[derive(Debug, Default)]
@@ -127,6 +232,8 @@ struct TunnelDevice {
     mtu: usize,
     rx_queue: VecDeque<Vec<u8>>,
     tx_queue: VecDeque<Vec<u8>>,
+    rx_pool: Vec<Vec<u8>>,
+    tx_pool: Vec<Vec<u8>>,
 }
 
 impl TunnelDevice {
@@ -135,46 +242,93 @@ impl TunnelDevice {
             mtu,
             rx_queue: VecDeque::with_capacity(64),
             tx_queue: VecDeque::with_capacity(64),
+            rx_pool: Vec::with_capacity(PACKET_POOL_LIMIT),
+            tx_pool: Vec::with_capacity(PACKET_POOL_LIMIT),
+        }
+    }
+
+    fn take_rx_buf(&mut self) -> Vec<u8> {
+        self.rx_pool
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(MAX_PLAINTEXT))
+    }
+
+    fn return_rx_buf(&mut self, mut buf: Vec<u8>) {
+        buf.clear();
+        if self.rx_pool.len() < PACKET_POOL_LIMIT {
+            self.rx_pool.push(buf);
+        }
+    }
+
+    fn return_tx_buf(&mut self, mut buf: Vec<u8>) {
+        buf.clear();
+        if self.tx_pool.len() < PACKET_POOL_LIMIT {
+            self.tx_pool.push(buf);
         }
     }
 }
 
-struct TunnelRxToken(Vec<u8>);
+struct TunnelRxToken<'a> {
+    pkt: Vec<u8>,
+    pool: &'a mut Vec<Vec<u8>>,
+}
 
-impl RxToken for TunnelRxToken {
-    fn consume<R, F>(self, f: F) -> R
+impl<'a> RxToken for TunnelRxToken<'a> {
+    fn consume<R, F>(mut self, f: F) -> R
     where
         F: FnOnce(&[u8]) -> R,
     {
-        f(&self.0)
+        let res = f(&self.pkt);
+        self.pkt.clear();
+        if self.pool.len() < PACKET_POOL_LIMIT {
+            self.pool.push(self.pkt);
+        }
+        res
     }
 }
 
-struct TunnelTxToken<'a>(&'a mut VecDeque<Vec<u8>>);
+struct TunnelTxToken<'a> {
+    queue: &'a mut VecDeque<Vec<u8>>,
+    pool: &'a mut Vec<Vec<u8>>,
+}
 
 impl<'a> TxToken for TunnelTxToken<'a> {
     fn consume<R, F>(self, len: usize, f: F) -> R
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        let mut buf = vec![0u8; len];
+        let mut buf = self.pool.pop().unwrap_or_else(|| Vec::with_capacity(len));
+        buf.clear();
+        buf.resize(len, 0);
         let res = f(&mut buf);
-        self.0.push_back(buf);
+        self.queue.push_back(buf);
         res
     }
 }
 
 impl Device for TunnelDevice {
-    type RxToken<'a> = TunnelRxToken where Self: 'a;
+    type RxToken<'a> = TunnelRxToken<'a> where Self: 'a;
     type TxToken<'a> = TunnelTxToken<'a> where Self: 'a;
 
     fn receive(&mut self, _timestamp: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
         let pkt = self.rx_queue.pop_front()?;
-        Some((TunnelRxToken(pkt), TunnelTxToken(&mut self.tx_queue)))
+        Some((
+            TunnelRxToken {
+                pkt,
+                pool: &mut self.rx_pool,
+            },
+            TunnelTxToken {
+                queue: &mut self.tx_queue,
+                pool: &mut self.tx_pool,
+            },
+        ))
     }
 
     fn transmit(&mut self, _timestamp: SmolInstant) -> Option<Self::TxToken<'_>> {
-        Some(TunnelTxToken(&mut self.tx_queue))
+        Some(TunnelTxToken {
+            queue: &mut self.tx_queue,
+            pool: &mut self.tx_pool,
+        })
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
@@ -231,6 +385,13 @@ where
 {
     let udp = UdpSocket::bind("0.0.0.0:0")?;
     udp.set_nonblocking(true)?;
+    let (rcvbuf, sndbuf) = tune_udp_socket(&udp);
+    if cfg.debug {
+        eprintln!(
+            "[DEBUG] UDP socket buffers tuned: SO_RCVBUF={:?} SO_SNDBUF={:?} (target={UDP_SOCK_BUF})",
+            rcvbuf, sndbuf
+        );
+    }
 
     let mut device = TunnelDevice::new(cfg.mtu);
     let start = Instant::now();
@@ -294,6 +455,8 @@ where
     let mut last_tx = Instant::now();
     let mut ka_interval = next_keepalive_interval(cfg.keepalive_secs, link.obfuscate);
     let mut udp_buf = [0u8; MAX_WIRE + 64];
+    let mut tx_dg_buf = Vec::with_capacity(MAX_WIRE);
+    let mut tcp_rx_scratch = vec![0u8; TCP_RECV_SCRATCH];
 
     while !stop.load(Ordering::Relaxed) {
         let mut did_work = false;
@@ -303,18 +466,21 @@ where
             match udp.recv_from(&mut udp_buf) {
                 Ok((n, src)) => {
                     did_work = true;
-                    match link.decode_ingress(&udp_buf[..n]) {
-                        Some(IngressPacket::Data(ip_pkt)) => {
+                    let mut ip_pkt = device.take_rx_buf();
+                    match link.decode_ingress_into(&udp_buf[..n], &mut ip_pkt) {
+                        Some(IngressKind::Data) => {
                             stats.udp_rx.fetch_add(1, Ordering::Relaxed);
                             device.rx_queue.push_back(ip_pkt);
                         }
-                        Some(IngressPacket::Keepalive) => {
+                        Some(IngressKind::Keepalive) => {
+                            device.return_rx_buf(ip_pkt);
                             stats.udp_rx.fetch_add(1, Ordering::Relaxed);
                             if cfg.debug {
                                 eprintln!("[DEBUG] received keepalive from {src}");
                             }
                         }
                         None => {
+                            device.return_rx_buf(ip_pkt);
                             stats.udp_drop.fetch_add(1, Ordering::Relaxed);
                             if cfg.debug {
                                 eprintln!("[DEBUG] dropped invalid/unauthenticated UDP datagram ({n}B from {src})");
@@ -375,12 +541,11 @@ where
             if slot.attached {
                 // Socket RX -> Worker
                 if sock.can_recv() {
-                    let mut tmp = [0u8; 8192];
-                    if let Ok(n) = sock.recv_slice(&mut tmp) {
+                    if let Ok(n) = sock.recv_slice(&mut tcp_rx_scratch) {
                         if n > 0 {
                             did_work = true;
                             if let Some(ref tx) = slot.to_worker {
-                                if tx.send(tmp[..n].to_vec()).is_err() {
+                                if tx.send(tcp_rx_scratch[..n].to_vec()).is_err() {
                                     sock.close();
                                 }
                             }
@@ -406,15 +571,17 @@ where
                     }
                 }
 
-                if !slot.tx_pending.is_empty() && sock.can_send() {
+                while !slot.tx_pending.is_empty() && sock.can_send() {
                     let (a, _) = slot.tx_pending.as_slices();
-                    if !a.is_empty() {
-                        if let Ok(sent) = sock.send_slice(a) {
-                            if sent > 0 {
-                                slot.tx_pending.drain(..sent);
-                                did_work = true;
-                            }
+                    if a.is_empty() {
+                        break;
+                    }
+                    match sock.send_slice(a) {
+                        Ok(sent) if sent > 0 => {
+                            slot.tx_pending.drain(..sent);
+                            did_work = true;
                         }
+                        _ => break,
                     }
                 }
 
@@ -449,19 +616,20 @@ where
         // 4. Encrypt & flush outgoing IPv4 packets over Subnetra UDP
         while let Some(ip_pkt) = device.tx_queue.pop_front() {
             did_work = true;
-            match link.encode_data(&ip_pkt) {
-                Ok(dg) => {
-                    if udp.send_to(&dg, cfg.hub_addr).is_ok() {
+            match link.encode_data_into(&ip_pkt, &mut tx_dg_buf) {
+                Ok(()) => {
+                    if udp.send_to(&tx_dg_buf, cfg.hub_addr).is_ok() {
                         stats.udp_tx.fetch_add(1, Ordering::Relaxed);
                         last_tx = Instant::now();
                     }
                 }
                 Err(e) => {
                     if cfg.debug {
-                        eprintln!("[WARN] encode_data failed: {e}");
+                        eprintln!("[WARN] encode_data_into failed: {e}");
                     }
                 }
             }
+            device.return_tx_buf(ip_pkt);
         }
 
         // 5. NAT keepalive timer
@@ -487,7 +655,12 @@ where
         }
 
         if !did_work {
-            std::thread::sleep(Duration::from_millis(2));
+            let sleep_dur = if stats.active_sessions.load(Ordering::Relaxed) > 0 {
+                Duration::from_micros(500)
+            } else {
+                Duration::from_millis(2)
+            };
+            std::thread::sleep(sleep_dur);
         }
     }
 
@@ -495,4 +668,26 @@ where
         eprintln!("[INFO] tunnel reactor shutting down cleanly");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tune_udp_socket_succeeds_on_bound_socket() {
+        let udp = UdpSocket::bind("127.0.0.1:0").expect("bind loopback udp socket");
+        let (rcvbuf, sndbuf) = tune_udp_socket(&udp);
+        #[cfg(any(unix, windows))]
+        {
+            assert!(
+                rcvbuf.is_some_and(|n| n > 0),
+                "expected positive SO_RCVBUF after tuning, got {rcvbuf:?}"
+            );
+            assert!(
+                sndbuf.is_some_and(|n| n > 0),
+                "expected positive SO_SNDBUF after tuning, got {sndbuf:?}"
+            );
+        }
+    }
 }
