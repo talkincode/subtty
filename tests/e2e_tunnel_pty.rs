@@ -605,3 +605,260 @@ fn e2e_wire_v1_file_put_and_get() {
     stop.store(true, Ordering::Relaxed);
     let _ = agent_thread.join();
 }
+
+#[test]
+fn e2e_wire_v1_screen_shot_windows_and_input() {
+    use subtty::screen::{FrameMeta, ScreenRequest, ScreenResponse};
+
+    let psk = parse_psk_hex("9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c")
+        .unwrap();
+    let auth_key = derive_default_auth_key(&psk);
+    let epoch = current_boot_epoch().unwrap();
+
+    let hub_udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    hub_udp.set_nonblocking(true).unwrap();
+    let hub_addr = hub_udp.local_addr().unwrap();
+
+    let agent_link = WireLink::new(&psk, 12, 1, true, epoch).unwrap();
+    let mut hub_link = WireLink::new(&psk, 1, 12, true, epoch).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_agent = Arc::clone(&stop);
+    let stats = Arc::new(NetStats::default());
+
+    let agent_thread = thread::spawn(move || {
+        let cfg = ReactorConfig {
+            hub_addr,
+            overlay_ip: Ipv4Addr::new(10, 70, 0, 10),
+            overlay_prefix: 24,
+            listen_port: 2222,
+            mtu: 1380,
+            keepalive_secs: 15,
+            debug: false,
+        };
+        let _ = run_tunnel_reactor(cfg, agent_link, stop_agent, stats, move |stream| {
+            thread::spawn(move || {
+                handle_channel_session(stream, auth_key, "/bin/sh".to_string(), false);
+            });
+        });
+    });
+
+    // Wait for initial keepalive
+    let mut agent_udp_addr = None;
+    let mut buf = [0u8; MAX_WIRE + 64];
+    let ka_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < ka_deadline {
+        if let Ok((n, src)) = hub_udp.recv_from(&mut buf) {
+            if hub_link.decode_ingress(&buf[..n]) == Some(IngressPacket::Keepalive) {
+                agent_udp_addr = Some(src);
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(agent_udp_addr.is_some());
+
+    // Open one persistent SessionMode::Screen connection over Wire v1 + smoltcp
+    let mut dev = MemDevice {
+        rx: VecDeque::new(),
+        tx: VecDeque::new(),
+    };
+    let start = Instant::now();
+    let now = |s: Instant| SmolInstant::from_millis(s.elapsed().as_millis() as i64);
+    let mut iface = Interface::new(IfaceConfig::new(HardwareAddress::Ip), &mut dev, now(start));
+    iface.update_ip_addrs(|addrs| {
+        addrs
+            .push(IpCidr::new(
+                IpAddress::Ipv4(Ipv4Address::new(10, 70, 0, 2)),
+                24,
+            ))
+            .unwrap();
+    });
+    let mut sockets = SocketSet::new(vec![]);
+    let sock = TcpSocket::new(
+        TcpSocketBuffer::new(vec![0u8; 65536]),
+        TcpSocketBuffer::new(vec![0u8; 65536]),
+    );
+    let sh = sockets.add(sock);
+    sockets
+        .get_mut::<TcpSocket>(sh)
+        .connect(
+            iface.context(),
+            (Ipv4Address::new(10, 70, 0, 10), 2222),
+            42001,
+        )
+        .unwrap();
+
+    let mut rx_stream = Vec::new();
+    let mut tx_queue = VecDeque::<u8>::new();
+    let mut udp_buf = [0u8; MAX_WIRE + 64];
+
+    let mut step_until_frame = |tx_q: &mut VecDeque<u8>| -> Frame {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            loop {
+                match hub_udp.recv_from(&mut udp_buf) {
+                    Ok((n, src)) => {
+                        if let Some(pkt) = hub_link.decode_ingress(&udp_buf[..n]) {
+                            agent_udp_addr = Some(src);
+                            if let IngressPacket::Data(ip_pkt) = pkt {
+                                dev.rx.push_back(ip_pkt);
+                            }
+                        }
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => break,
+                }
+            }
+            iface.poll(now(start), &mut dev, &mut sockets);
+            if let Some(dst) = agent_udp_addr {
+                while let Some(ip_pkt) = dev.tx.pop_front() {
+                    let dg = hub_link.encode_data(&ip_pkt).unwrap();
+                    let _ = hub_udp.send_to(&dg, dst);
+                }
+            }
+            let s = sockets.get_mut::<TcpSocket>(sh);
+            if !tx_q.is_empty() && s.can_send() {
+                let (a, _) = tx_q.as_slices();
+                if let Ok(n) = s.send_slice(a) {
+                    tx_q.drain(..n);
+                }
+            }
+            if s.can_recv() {
+                let mut tmp = [0u8; 8192];
+                if let Ok(n) = s.recv_slice(&mut tmp) {
+                    rx_stream.extend_from_slice(&tmp[..n]);
+                }
+            }
+            if rx_stream.len() >= 5 {
+                let len = u32::from_be_bytes([rx_stream[1], rx_stream[2], rx_stream[3], rx_stream[4]])
+                    as usize;
+                if rx_stream.len() >= 5 + len {
+                    let fb: Vec<u8> = rx_stream.drain(..5 + len).collect();
+                    return read_frame(&mut Cursor::new(fb)).unwrap();
+                }
+            }
+            iface.poll(now(start), &mut dev, &mut sockets);
+            if let Some(dst) = agent_udp_addr {
+                while let Some(ip_pkt) = dev.tx.pop_front() {
+                    let dg = hub_link.encode_data(&ip_pkt).unwrap();
+                    let _ = hub_udp.send_to(&dg, dst);
+                }
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        panic!("timeout waiting for frame");
+    };
+
+    // 1. Handshake
+    let nonce = match step_until_frame(&mut tx_queue) {
+        Frame::AuthChallenge(n) => n,
+        other => panic!("expected challenge, got {other:?}"),
+    };
+    let proof = compute_auth_proof(&auth_key, &nonce);
+    let mut b = Vec::new();
+    write_frame(
+        &mut b,
+        &Frame::AuthResponse(AuthRequest {
+            proof,
+            mode: SessionMode::Screen,
+            cols: 80,
+            rows: 24,
+            command: String::new(),
+        }),
+    )
+    .unwrap();
+    tx_queue.extend(b);
+    assert_eq!(step_until_frame(&mut tx_queue), Frame::AuthOk);
+
+    // 2. Shot -> valid JPEG + hash
+    let mut b = Vec::new();
+    write_frame(
+        &mut b,
+        &Frame::ScreenReq(
+            serde_json::to_string(&ScreenRequest::Shot {
+                scale: 0.5,
+                quality: 70,
+                if_changed_hash: None,
+            })
+            .unwrap(),
+        ),
+    )
+    .unwrap();
+    tx_queue.extend(b);
+    let hash = match step_until_frame(&mut tx_queue) {
+        Frame::ScreenFrame {
+            width,
+            height,
+            meta_json,
+            jpeg,
+            ..
+        } => {
+            assert_eq!((width, height), (160, 90));
+            assert!(jpeg.len() > 100 && jpeg[0] == 0xff && jpeg[1] == 0xd8);
+            let meta: FrameMeta = serde_json::from_str(&meta_json).unwrap();
+            meta.hash
+        }
+        other => panic!("expected ScreenFrame, got {other:?}"),
+    };
+
+    // 3. Shot with same hash -> unchanged: true (0 JPEG bytes!)
+    let mut b = Vec::new();
+    write_frame(
+        &mut b,
+        &Frame::ScreenReq(
+            serde_json::to_string(&ScreenRequest::Shot {
+                scale: 0.5,
+                quality: 70,
+                if_changed_hash: Some(hash),
+            })
+            .unwrap(),
+        ),
+    )
+    .unwrap();
+    tx_queue.extend(b);
+    match step_until_frame(&mut tx_queue) {
+        Frame::ScreenResp(j) => {
+            let r: ScreenResponse = serde_json::from_str(&j).unwrap();
+            assert!(r.ok && r.unchanged == Some(true));
+        }
+        other => panic!("expected unchanged ScreenResp, got {other:?}"),
+    }
+
+    // 4. Windows + Click + Type + Key
+    for req in [
+        ScreenRequest::Windows,
+        ScreenRequest::Click {
+            x: 80,
+            y: 45,
+            button: "left".into(),
+            double: false,
+            space_w: Some(160),
+            space_h: Some(90),
+        },
+        ScreenRequest::Type {
+            text: "你好 subtty".into(),
+        },
+        ScreenRequest::Key {
+            combo: "ctrl+c".into(),
+        },
+    ] {
+        let mut b = Vec::new();
+        write_frame(
+            &mut b,
+            &Frame::ScreenReq(serde_json::to_string(&req).unwrap()),
+        )
+        .unwrap();
+        tx_queue.extend(b);
+        match step_until_frame(&mut tx_queue) {
+            Frame::ScreenResp(j) => {
+                let r: ScreenResponse = serde_json::from_str(&j).unwrap();
+                assert!(r.ok, "request failed: {j}");
+            }
+            other => panic!("expected ScreenResp, got {other:?}"),
+        }
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = agent_thread.join();
+}

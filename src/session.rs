@@ -86,13 +86,17 @@ pub fn handle_channel_session(
             handle_file_get(&mut stream, &req.command, &peer, debug);
             return;
         }
+        SessionMode::Screen => {
+            handle_screen_session(&mut stream, &peer, debug);
+            return;
+        }
         SessionMode::Interactive | SessionMode::Exec => {}
     }
 
     let cmd_opt = match req.mode {
         SessionMode::Interactive => None,
         SessionMode::Exec => Some(req.command.as_str()),
-        SessionMode::FilePut | SessionMode::FileGet => unreachable!(),
+        SessionMode::FilePut | SessionMode::FileGet | SessionMode::Screen => unreachable!(),
     };
 
     if debug {
@@ -396,5 +400,97 @@ fn handle_file_get(stream: &mut ChannelStream, remote_path: &str, peer: &str, de
     let _ = read_frame(stream);
     if debug {
         eprintln!("[INFO] [{peer}] file get complete <- {remote_path} ({size} bytes)");
+    }
+}
+
+fn handle_screen_session(stream: &mut ChannelStream, peer: &str, debug: bool) {
+    use crate::screen::{handle_request, ScreenRequest, ScreenResponse, ShotResult};
+
+    if debug {
+        eprintln!("[INFO] [{peer}] screen/desktop session started");
+    }
+
+    loop {
+        match read_frame(stream) {
+            Ok(Frame::ScreenReq(json)) => {
+                let req: ScreenRequest = match serde_json::from_str(&json) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let err = serde_json::to_string(&ScreenResponse::err(format!(
+                            "invalid screen request: {e}"
+                        )))
+                        .unwrap();
+                        if write_frame(stream, &Frame::ScreenResp(err)).is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                };
+
+                match handle_request(req) {
+                    Ok(Ok(ShotResult::Unchanged { hash })) => {
+                        let resp = ScreenResponse {
+                            ok: true,
+                            error: None,
+                            unchanged: Some(true),
+                            hash: Some(hash),
+                            windows: None,
+                        };
+                        let resp_json = serde_json::to_string(&resp).unwrap();
+                        if write_frame(stream, &Frame::ScreenResp(resp_json)).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(Ok(ShotResult::Frame {
+                        width,
+                        height,
+                        real_width,
+                        real_height,
+                        meta,
+                        jpeg,
+                    })) => {
+                        let meta_json = serde_json::to_string(&meta).unwrap_or_default();
+                        if write_frame(
+                            stream,
+                            &Frame::ScreenFrame {
+                                width,
+                                height,
+                                real_width,
+                                real_height,
+                                meta_json,
+                                jpeg,
+                            },
+                        )
+                        .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Ok(Err(resp)) => {
+                        let resp_json = serde_json::to_string(&resp).unwrap();
+                        if write_frame(stream, &Frame::ScreenResp(resp_json)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let err = serde_json::to_string(&ScreenResponse::err(e)).unwrap();
+                        if write_frame(stream, &Frame::ScreenResp(err)).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            Ok(Frame::Ping) => {
+                if write_frame(stream, &Frame::Pong).is_err() {
+                    break;
+                }
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+
+    if debug {
+        eprintln!("[INFO] [{peer}] screen/desktop session ended");
     }
 }

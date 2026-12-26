@@ -528,3 +528,116 @@ pub fn run_file_get(
     );
     Ok(())
 }
+
+/// Connect and authenticate a `SessionMode::Screen` persistent TCP stream.
+pub fn connect_screen_session(
+    target: &str,
+    auth_key: Key,
+    timeout_secs: Option<u64>,
+    debug: bool,
+) -> Result<TcpStream, String> {
+    connect_and_auth(
+        target,
+        auth_key,
+        SessionMode::Screen,
+        String::new(),
+        timeout_secs,
+        debug,
+    )
+}
+
+/// Execute a single `ScreenRequest` (`shot`, `windows`, `click`, `move`, `drag`, `scroll`, `type`, `key`).
+pub fn run_screen_single(
+    target: &str,
+    auth_key: Key,
+    req: &crate::screen::ScreenRequest,
+    out_path: Option<&str>,
+    as_json: bool,
+    timeout_secs: Option<u64>,
+    debug: bool,
+) -> Result<(), String> {
+    let mut stream = connect_screen_session(target, auth_key, timeout_secs.or(Some(15)), debug)?;
+    let req_json = serde_json::to_string(req).map_err(|e| format!("serialize req: {e}"))?;
+    write_frame(&mut stream, &Frame::ScreenReq(req_json))
+        .map_err(|e| format!("failed to send screen request: {e}"))?;
+
+    match read_frame(&mut stream).map_err(|e| format!("failed to read screen response: {e}"))? {
+        Frame::ScreenFrame {
+            width,
+            height,
+            real_width,
+            real_height,
+            meta_json,
+            jpeg,
+        } => {
+            let meta: crate::screen::FrameMeta =
+                serde_json::from_str(&meta_json).unwrap_or(crate::screen::FrameMeta {
+                    hash: 0,
+                    active_window: String::new(),
+                    origin_x: 0,
+                    origin_y: 0,
+                });
+            let save_path = out_path.unwrap_or("screen.jpg");
+            let dest = Path::new(save_path);
+            if let Some(parent) = dest.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent).map_err(|e| {
+                        format!("failed to create directory {}: {e}", parent.display())
+                    })?;
+                }
+            }
+            fs::write(dest, &jpeg)
+                .map_err(|e| format!("failed to write screenshot '{save_path}': {e}"))?;
+
+            if as_json {
+                let summary = serde_json::json!({
+                    "ok": true,
+                    "path": save_path,
+                    "bytes": jpeg.len(),
+                    "width": width,
+                    "height": height,
+                    "real_width": real_width,
+                    "real_height": real_height,
+                    "origin_x": meta.origin_x,
+                    "origin_y": meta.origin_y,
+                    "active_window": meta.active_window,
+                    "hash": meta.hash,
+                });
+                println!("{}", serde_json::to_string(&summary).unwrap());
+            } else {
+                println!(
+                    "saved {save_path} ({width}x{height}, real={real_width}x{real_height}, {} bytes, active=\"{}\")",
+                    jpeg.len(),
+                    meta.active_window
+                );
+            }
+            Ok(())
+        }
+        Frame::ScreenResp(resp_json) => {
+            let resp: crate::screen::ScreenResponse = serde_json::from_str(&resp_json)
+                .unwrap_or_else(|_| crate::screen::ScreenResponse::err(resp_json.clone()));
+            if !resp.ok {
+                let msg = resp.error.unwrap_or_else(|| "remote screen error".into());
+                if as_json {
+                    println!("{resp_json}");
+                }
+                return Err(msg);
+            }
+            if as_json {
+                println!("{resp_json}");
+            } else if let Some(wins) = resp.windows {
+                for w in wins {
+                    let marker = if w.active { "*" } else { " " };
+                    println!(
+                        "{marker} [{}] {} ({},{} {}x{})",
+                        w.hwnd, w.title, w.x, w.y, w.width, w.height
+                    );
+                }
+            } else {
+                println!("ok");
+            }
+            Ok(())
+        }
+        other => Err(format!("unexpected screen response frame: {other:?}")),
+    }
+}

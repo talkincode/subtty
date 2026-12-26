@@ -55,6 +55,32 @@ subtty put ./config.json "C:\deploy\config.json"
 subtty get "C:\logs\service.log" ./service.log
 ```
 
+## Remote desktop & GUI automation (`subtty screen` / `subtty desktop`)
+
+For Windows GUI tasks (popups, installers, visual inspection), use the deterministic `subtty screen` commands in an **observe → act → verify** loop (always pass `--json` for structured output):
+
+```bash
+# 1. Capture a screenshot (JPEG) and read dimensions + active window
+subtty screen shot --out screen.jpg --scale 0.75 --quality 75 --json
+
+# 2. List visible windows with exact titles and bounding boxes
+subtty screen windows --json
+
+# 3. Deterministic mouse & keyboard actions (pass --space WxH when clicking on a scaled shot)
+subtty screen click 640 360 --space 1440x810 --json
+subtty screen click 640 360 --double --space 1440x810 --json
+subtty screen click 640 360 --button right --space 1440x810 --json
+subtty screen drag 100 100 500 500 --space 1440x810 --json
+subtty screen scroll -3 --x 640 --y 360 --space 1440x810 --json
+subtty screen type "你好世界 123" --json
+subtty screen key "ctrl+shift+esc" --json
+
+# Optional human-facing browser viewer (127.0.0.1 HTTP + embedded canvas)
+subtty desktop 10.70.0.10:2222
+```
+
+- **Windows Session 0 note**: Desktop capture and `SendInput` require `subtty.exe` to run inside an interactive user desktop session (not Session 0 Windows Service).
+
 ## Windows host setup reference
 
 ```powershell

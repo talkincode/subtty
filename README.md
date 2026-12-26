@@ -53,6 +53,16 @@ subtty connect
 # Upload / download files (32 KB streaming chunks + BLAKE2b-256 verification)
 subtty put ./app.zip "C:\deploy\app.zip"
 subtty get "C:\logs\service.log" ./service.log
+
+# Agent-native GUI screenshot & input automation (JSON output)
+subtty screen shot --out screen.jpg --scale 0.75 --json
+subtty screen windows --json
+subtty screen click 640 360 --space 1440x810 --json
+subtty screen type "hello" --json
+subtty screen key "win+r" --json
+
+# Lightweight browser remote desktop viewer (zero GUI dependencies)
+subtty desktop 10.70.0.10:2222
 ```
 
 ### 3. Install as a Windows Service (Administrator)

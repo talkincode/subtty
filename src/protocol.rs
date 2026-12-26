@@ -22,7 +22,7 @@ use blake2::Blake2bMac;
 use std::io::{self, Read, Write};
 use subtle::ConstantTimeEq;
 
-pub const MAX_FRAME_LEN: usize = 64 * 1024;
+pub const MAX_FRAME_LEN: usize = 8 * 1024 * 1024;
 const AUTH_DOMAIN: &[u8] = b"subtty-auth-v1";
 
 pub const MSG_AUTH_CHALLENGE: u8 = 0x01;
@@ -38,6 +38,9 @@ pub const MSG_FILE_META: u8 = 0x20;
 pub const MSG_FILE_DONE: u8 = 0x21;
 pub const MSG_FILE_OK: u8 = 0x22;
 pub const MSG_FILE_ERR: u8 = 0x23;
+pub const MSG_SCREEN_REQ: u8 = 0x30;
+pub const MSG_SCREEN_RESP: u8 = 0x31;
+pub const MSG_SCREEN_FRAME: u8 = 0x32;
 
 pub const FILE_CHUNK_SIZE: usize = 32 * 1024;
 
@@ -47,6 +50,7 @@ pub enum SessionMode {
     Exec = 1,
     FilePut = 2,
     FileGet = 3,
+    Screen = 4,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +77,16 @@ pub enum Frame {
     FileDone([u8; 32]),
     FileOk,
     FileErr(String),
+    ScreenReq(String),
+    ScreenResp(String),
+    ScreenFrame {
+        width: u16,
+        height: u16,
+        real_width: u16,
+        real_height: u16,
+        meta_json: String,
+        jpeg: Vec<u8>,
+    },
 }
 
 pub fn generate_nonce() -> io::Result<[u8; 32]> {
@@ -126,6 +140,27 @@ pub fn write_frame<W: Write>(w: &mut W, frame: &Frame) -> io::Result<()> {
         Frame::FileDone(hash) => (MSG_FILE_DONE, hash.to_vec()),
         Frame::FileOk => (MSG_FILE_OK, Vec::new()),
         Frame::FileErr(msg) => (MSG_FILE_ERR, msg.as_bytes().to_vec()),
+        Frame::ScreenReq(json) => (MSG_SCREEN_REQ, json.as_bytes().to_vec()),
+        Frame::ScreenResp(json) => (MSG_SCREEN_RESP, json.as_bytes().to_vec()),
+        Frame::ScreenFrame {
+            width,
+            height,
+            real_width,
+            real_height,
+            meta_json,
+            jpeg,
+        } => {
+            let meta_bytes = meta_json.as_bytes();
+            let mut p = Vec::with_capacity(10 + meta_bytes.len() + jpeg.len());
+            p.extend_from_slice(&width.to_be_bytes());
+            p.extend_from_slice(&height.to_be_bytes());
+            p.extend_from_slice(&real_width.to_be_bytes());
+            p.extend_from_slice(&real_height.to_be_bytes());
+            p.extend_from_slice(&(meta_bytes.len() as u16).to_be_bytes());
+            p.extend_from_slice(meta_bytes);
+            p.extend_from_slice(jpeg);
+            (MSG_SCREEN_FRAME, p)
+        }
     };
 
     if payload.len() > MAX_FRAME_LEN {
@@ -181,6 +216,7 @@ pub fn read_frame<R: Read>(r: &mut R) -> io::Result<Frame> {
                 1 => SessionMode::Exec,
                 2 => SessionMode::FilePut,
                 3 => SessionMode::FileGet,
+                4 => SessionMode::Screen,
                 _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid mode")),
             };
             let cols = u16::from_be_bytes([payload[33], payload[34]]);
@@ -241,6 +277,35 @@ pub fn read_frame<R: Read>(r: &mut R) -> io::Result<Frame> {
         MSG_FILE_ERR => Ok(Frame::FileErr(
             String::from_utf8_lossy(&payload).into_owned(),
         )),
+        MSG_SCREEN_REQ => Ok(Frame::ScreenReq(
+            String::from_utf8_lossy(&payload).into_owned(),
+        )),
+        MSG_SCREEN_RESP => Ok(Frame::ScreenResp(
+            String::from_utf8_lossy(&payload).into_owned(),
+        )),
+        MSG_SCREEN_FRAME => {
+            if payload.len() < 10 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "bad screen_frame len"));
+            }
+            let width = u16::from_be_bytes([payload[0], payload[1]]);
+            let height = u16::from_be_bytes([payload[2], payload[3]]);
+            let real_width = u16::from_be_bytes([payload[4], payload[5]]);
+            let real_height = u16::from_be_bytes([payload[6], payload[7]]);
+            let meta_len = u16::from_be_bytes([payload[8], payload[9]]) as usize;
+            if payload.len() < 10 + meta_len {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "bad screen_frame meta_len"));
+            }
+            let meta_json = String::from_utf8_lossy(&payload[10..10 + meta_len]).into_owned();
+            let jpeg = payload[10 + meta_len..].to_vec();
+            Ok(Frame::ScreenFrame {
+                width,
+                height,
+                real_width,
+                real_height,
+                meta_json,
+                jpeg,
+            })
+        }
         other => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("unknown frame type 0x{other:02x}"),
