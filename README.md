@@ -94,6 +94,10 @@ subtty -H win-office upgrade ./subtty-windows-amd64.exe --service-name subtty
 
 > `service install` writes the resolved config to `%ProgramData%\subtty\config.json` (Windows), `~/.config/subtty/<name>.json` (macOS), or `/etc/subtty/config.json` (Linux) with `0600` permissions on Unix so the PSK is **never** exposed in process arguments.
 
+## Throughput tuning
+
+The userspace TCP stack uses Reno congestion control, bounded send-queue backpressure and a token-bucket egress pacer (default 4000 packets/s, ~5 MB/s of 1380-byte packets) so agent -> client transfers (`get`, tunnel egress) do not overflow WAN/NAT/Hub queues. Override the pacer with `SUBTTY_TX_PPS=<packets/s>` in the agent environment (`0` disables pacing, e.g. for fast LAN links).
+
 ## Build & Cross-Compile
 
 ```bash

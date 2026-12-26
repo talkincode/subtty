@@ -8,8 +8,10 @@
 use crate::wire::{IngressKind, WireLink, MAX_PLAINTEXT, MAX_WIRE};
 use smoltcp::iface::{Config as IfaceConfig, Interface, PollResult, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
-use smoltcp::socket::tcp::{Socket as TcpSocket, SocketBuffer as TcpSocketBuffer, State as TcpState};
-use smoltcp::time::Instant as SmolInstant;
+use smoltcp::socket::tcp::{
+    CongestionControl, Socket as TcpSocket, SocketBuffer as TcpSocketBuffer, State as TcpState,
+};
+use smoltcp::time::{Duration as SmolDuration, Instant as SmolInstant};
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, Ipv4Address};
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
@@ -31,6 +33,43 @@ const UDP_SOCK_BUF_CANDIDATES: [i32; 4] = [
     512 * 1024,
 ];
 const PACKET_POOL_LIMIT: usize = 64;
+
+/// Congestion control for every session socket. Without it `smoltcp` blasts the
+/// whole send window as one UDP burst, overflowing WAN/NAT/Hub queues and
+/// causing repeated RTO stalls on the egress (Windows -> client) direction.
+const TCP_KEEPALIVE_SECS: u64 = 15;
+const TCP_TIMEOUT_SECS: u64 = 60;
+/// Egress pacing: token bucket (packets/second, burst packets) applied to every
+/// outgoing IPv4 packet before it is encrypted and sent as UDP.
+const TX_PACE_PPS: u64 = 4000;
+/// Environment override for the egress pacing rate in packets/second (`0` disables pacing).
+const TX_PACE_ENV: &str = "SUBTTY_TX_PPS";
+
+fn tx_pace_pps() -> u64 {
+    match std::env::var(TX_PACE_ENV).ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(0) => 1_000_000,
+        Some(n) => n.min(1_000_000),
+        None => TX_PACE_PPS,
+    }
+}
+const TX_PACE_BURST: u64 = 8;
+/// Max packets buffered between `smoltcp` and the pacer; beyond this `smoltcp`
+/// keeps data in the socket instead of queueing it.
+const TX_QUEUE_CAP: usize = 64;
+const TCP_CONGESTION: CongestionControl = CongestionControl::Reno;
+
+/// (Re-)arm a session socket for the next connection. `smoltcp` keeps the
+/// congestion controller state (cwnd/ssthresh) across `reset()`, so it is
+/// replaced with a fresh instance before every `listen()`.
+fn arm_listener(sock: &mut TcpSocket<'_>, port: u16) -> Result<(), smoltcp::socket::tcp::ListenError> {
+    if !sock.is_open() {
+        sock.set_congestion_control(TCP_CONGESTION);
+        // Reap sessions whose peer vanished (otherwise `active_sessions` lingers).
+        sock.set_keep_alive(Some(SmolDuration::from_secs(TCP_KEEPALIVE_SECS)));
+        sock.set_timeout(Some(SmolDuration::from_secs(TCP_TIMEOUT_SECS)));
+    }
+    sock.listen(port)
+}
 
 /// Best-effort tuning of `SO_RCVBUF` and `SO_SNDBUF` toward 4 MiB so high-BDP
 /// bursts do not drop UDP packets inside the OS socket queue.
@@ -325,6 +364,9 @@ impl Device for TunnelDevice {
     }
 
     fn transmit(&mut self, _timestamp: SmolInstant) -> Option<Self::TxToken<'_>> {
+        if self.tx_queue.len() >= TX_QUEUE_CAP {
+            return None;
+        }
         Some(TunnelTxToken {
             queue: &mut self.tx_queue,
             pool: &mut self.tx_pool,
@@ -424,7 +466,7 @@ where
             TcpSocketBuffer::new(vec![0u8; TCP_RX_BUF]),
             TcpSocketBuffer::new(vec![0u8; TCP_TX_BUF]),
         );
-        sock.listen(cfg.listen_port)
+        arm_listener(&mut sock, cfg.listen_port)
             .map_err(|e| io::Error::other(format!("smoltcp listen: {e:?}")))?;
         let handle = sockets.add(sock);
         slots.push(SessionSlot {
@@ -453,6 +495,10 @@ where
     }
 
     let mut last_tx = Instant::now();
+    let pace_pps = tx_pace_pps();
+    let mut last_pace = Instant::now();
+    // Token balance in micro-packets (1_000_000 == one packet).
+    let mut pace_tokens_us: u64 = TX_PACE_BURST * 1_000_000;
     let mut ka_interval = next_keepalive_interval(cfg.keepalive_secs, link.obfuscate);
     let mut udp_buf = [0u8; MAX_WIRE + 64];
     let mut tx_dg_buf = Vec::with_capacity(MAX_WIRE);
@@ -553,6 +599,13 @@ where
                     }
                 }
 
+                // Peer half-closed (FIN received) and everything is drained: signal EOF
+                // to the worker so it can finish instead of lingering in CLOSE_WAIT.
+                if slot.to_worker.is_some() && !sock.may_recv() && !sock.can_recv() {
+                    slot.to_worker = None;
+                    did_work = true;
+                }
+
                 // Worker -> Socket TX
                 let mut worker_closed = false;
                 if let Some(ref rx) = slot.from_worker {
@@ -599,11 +652,11 @@ where
                     if cfg.debug {
                         eprintln!("[INFO] TCP session closed; slot re-listening on :{}", cfg.listen_port);
                     }
-                    let _ = sock.listen(cfg.listen_port);
+                    let _ = arm_listener(sock, cfg.listen_port);
                     did_work = true;
                 }
             } else if sock.state() == TcpState::Closed {
-                let _ = sock.listen(cfg.listen_port);
+                let _ = arm_listener(sock, cfg.listen_port);
             }
         }
 
@@ -614,7 +667,15 @@ where
         }
 
         // 4. Encrypt & flush outgoing IPv4 packets over Subnetra UDP
-        while let Some(ip_pkt) = device.tx_queue.pop_front() {
+        let now_pace = Instant::now();
+        let elapsed_us = now_pace.duration_since(last_pace).as_micros() as u64;
+        last_pace = now_pace;
+        pace_tokens_us = (pace_tokens_us + elapsed_us * pace_pps).min(TX_PACE_BURST * 1_000_000);
+        while pace_tokens_us >= 1_000_000 {
+            let Some(ip_pkt) = device.tx_queue.pop_front() else {
+                break;
+            };
+            pace_tokens_us -= 1_000_000;
             did_work = true;
             match link.encode_data_into(&ip_pkt, &mut tx_dg_buf) {
                 Ok(()) => {
@@ -689,5 +750,30 @@ mod tests {
                 "expected positive SO_SNDBUF after tuning, got {sndbuf:?}"
             );
         }
+    }
+
+    #[test]
+    fn device_transmit_applies_backpressure_at_queue_cap() {
+        let mut dev = TunnelDevice::new(1380);
+        let ts = SmolInstant::from_millis(0);
+        for _ in 0..TX_QUEUE_CAP {
+            dev.tx_queue.push_back(vec![0u8; 40]);
+        }
+        assert!(dev.transmit(ts).is_none(), "full tx queue must stall smoltcp");
+        dev.tx_queue.pop_front();
+        assert!(dev.transmit(ts).is_some());
+    }
+
+    #[test]
+    fn arm_listener_sets_congestion_control_and_listens() {
+        let mut sock = TcpSocket::new(
+            TcpSocketBuffer::new(vec![0u8; 4096]),
+            TcpSocketBuffer::new(vec![0u8; 4096]),
+        );
+        arm_listener(&mut sock, 2222).expect("listen");
+        assert_eq!(sock.state(), TcpState::Listen);
+        assert_eq!(sock.congestion_control(), TCP_CONGESTION);
+        // Re-arming an already listening socket is a no-op, not an error.
+        arm_listener(&mut sock, 2222).expect("re-listen");
     }
 }

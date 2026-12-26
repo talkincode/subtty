@@ -1,6 +1,6 @@
 [package]
 name = "subtty"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2021"
 description = "Ultra-lightweight Windows remote CLI & ConPTY agent over Subnetra Wire v1"
 license = "MIT"
@@ -21,6 +21,8 @@ smoltcp = { version = "0.12", default-features = false, features = [
     "medium-ip",
     "proto-ipv4",
     "socket-tcp",
+    "socket-tcp-cubic",
+    "socket-tcp-reno",
     "socket-icmp",
 ] }
 subtle = "2"
