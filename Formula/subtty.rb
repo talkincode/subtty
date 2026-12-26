@@ -1,21 +1,21 @@
 class Subtty < Formula
   desc "Cross-platform remote CLI, tunnel, file sync & Agent-native desktop (Windows/macOS/Linux) over Subnetra Wire v1"
   homepage "https://github.com/talkincode/subtty"
-  version "0.4.2"
+  version "0.4.14"
   license "MIT"
 
   on_macos do
-    url "https://github.com/talkincode/subtty/releases/download/v0.4.2/subtty-v0.4.2-darwin-arm64.tar.gz"
-    sha256 "8ad840d13aa615d90118c6c303dd3621db1b5e86657cd49f9f6db16254cffdb7"
+    url "https://github.com/talkincode/subtty/releases/download/v0.4.14/subtty-v0.4.14-darwin-arm64.tar.gz"
+    sha256 "08d441758acf1f13ee27b55ab08798bd7ef9e3ca4fabf8c736808c07f4a71398"
   end
 
   on_linux do
     if Hardware::CPU.arm?
-      url "https://github.com/talkincode/subtty/releases/download/v0.4.2/subtty-v0.4.2-linux-arm64.tar.gz"
-      sha256 "67ede2024630f0bc563c4350d118301256b5fe856ae789cfacfca0081f9af93e"
+      url "https://github.com/talkincode/subtty/releases/download/v0.4.14/subtty-v0.4.14-linux-arm64.tar.gz"
+      sha256 "0d9703b3c1e6061faf3bb719142a735caf77bdbd24dc11b1bf07ba7e29721998"
     else
-      url "https://github.com/talkincode/subtty/releases/download/v0.4.2/subtty-v0.4.2-linux-amd64.tar.gz"
-      sha256 "7092336aec433b58aaccb018ab9d0d69d405abe9afeccc7b84e175382c511edf"
+      url "https://github.com/talkincode/subtty/releases/download/v0.4.14/subtty-v0.4.14-linux-amd64.tar.gz"
+      sha256 "36f416bd89a5705cc750e0f2ca18d21e4f568d2bd770786884cc0cf8488b64d1"
     end
   end
 

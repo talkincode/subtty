@@ -3,6 +3,11 @@
 //! Zero external DLLs or GPU driver dependencies: works across Windows 10/11/Server,
 //! Home & Pro editions, VMs, and multi-monitor virtual desktops.
 
+pub(crate) mod dib;
+pub(crate) mod dxgi;
+pub(crate) mod qsv;
+mod video;
+
 use super::{RawCapture, WindowInfo};
 use std::ptr::null_mut;
 use std::sync::Once;
@@ -10,7 +15,7 @@ use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
     ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS,
-    SRCCOPY,
+    SRCCOPY, StretchBlt, SetBrushOrgEx, SetStretchBltMode, HALFTONE,
 };
 use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -72,11 +77,19 @@ pub fn active_window() -> String {
 }
 
 pub(crate) fn capture_raw() -> Result<RawCapture, String> {
+    capture_scaled(1.0).map(|(raw, ..)| raw)
+}
+
+/// Downsample in GDI before transferring pixels to Rust. If the driver cannot
+/// stretch the bitmap, return the original for the portable scaler.
+pub(crate) fn capture_scaled(scale: f32) -> Result<(RawCapture, u16, u16, u64), String> {
     let (vx, vy, vw, vh) = virtual_screen_bounds();
     if vw <= 0 || vh <= 0 || vw > u16::MAX as i32 || vh > u16::MAX as i32 {
         return Err(format!("invalid virtual screen bounds {vw}x{vh}"));
     }
 
+    let (mut w, mut h) = (vw, vh);
+    let mut scale_us = 0;
     let bgra = unsafe {
         let hdc_screen = GetDC(null_mut());
         if hdc_screen.is_null() {
@@ -103,11 +116,42 @@ pub(crate) fn capture_raw() -> Result<RawCapture, String> {
             return Err("BitBlt failed (desktop may be locked or running in Session 0)".to_string());
         }
 
+        let mut source = hbm;
+        if scale < 0.99 && vw > 16 && vh > 16 {
+            let start = std::time::Instant::now();
+            let factor = scale.clamp(0.2, 1.0);
+            let dw = ((vw as f32 * factor).round() as i32).max(16);
+            let dh = ((vh as f32 * factor).round() as i32).max(16);
+            let dest = CreateCompatibleDC(hdc_screen);
+            if !dest.is_null() {
+                let small = CreateCompatibleBitmap(hdc_screen, dw, dh);
+                if !small.is_null() {
+                    let prev = SelectObject(dest, small);
+                    let scaled = !prev.is_null()
+                        && SetStretchBltMode(dest, HALFTONE) != 0
+                        && SetBrushOrgEx(dest, 0, 0, null_mut()) != 0
+                        && StretchBlt(dest, 0, 0, dw, dh, hdc_mem, 0, 0, vw, vh, SRCCOPY) != 0;
+                    if !prev.is_null() {
+                        SelectObject(dest, prev);
+                    }
+                    if scaled {
+                        source = small;
+                        (w, h) = (dw, dh);
+                    } else {
+                        DeleteObject(small);
+                    }
+                }
+                DeleteDC(dest);
+            }
+            scale_us = start.elapsed().as_micros() as u64;
+        }
+        // GetDIBits requires a bitmap that is not selected into a DC.
+        SelectObject(hdc_mem, old);
         let mut bmi: BITMAPINFO = std::mem::zeroed();
         bmi.bmiHeader = BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: vw,
-            biHeight: -vh, // top-down DIB
+            biWidth: w,
+            biHeight: -h, // top-down DIB
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB,
@@ -118,30 +162,32 @@ pub(crate) fn capture_raw() -> Result<RawCapture, String> {
             biClrImportant: 0,
         };
 
-        let mut buf = vec![0u8; (vw as usize) * (vh as usize) * 4];
+        let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
         let lines = GetDIBits(
             hdc_mem,
-            hbm,
+            source,
             0,
-            vh as u32,
+            h as u32,
             buf.as_mut_ptr() as *mut _,
             &mut bmi,
             DIB_RGB_COLORS,
         );
 
-        SelectObject(hdc_mem, old);
+        if source != hbm {
+            DeleteObject(source);
+        }
         DeleteObject(hbm);
         DeleteDC(hdc_mem);
         ReleaseDC(null_mut(), hdc_screen);
 
-        if lines == 0 {
-            return Err("GetDIBits returned 0 scanlines".to_string());
+        if lines != h {
+            return Err("GetDIBits returned incomplete scanlines".to_string());
         }
         buf
     };
 
     // Convert BGRA -> RGB24
-    let pixel_count = (vw as usize) * (vh as usize);
+    let pixel_count = (w as usize) * (h as usize);
     let mut rgb = Vec::with_capacity(pixel_count * 3);
     for px in bgra.as_chunks::<4>().0 {
         rgb.push(px[2]); // R
@@ -149,16 +195,17 @@ pub(crate) fn capture_raw() -> Result<RawCapture, String> {
         rgb.push(px[0]); // B
     }
 
-    Ok(RawCapture {
+    let raw = RawCapture {
         rgb,
-        width: vw as u16,
-        height: vh as u16,
+        width: w as u16,
+        height: h as u16,
         origin_x: vx,
         origin_y: vy,
         coord_scale_x: 1.0,
         coord_scale_y: 1.0,
         active_window: Some(active_window()),
-    })
+    };
+    Ok((raw, vw as u16, vh as u16, scale_us))
 }
 
 struct EnumCtx {

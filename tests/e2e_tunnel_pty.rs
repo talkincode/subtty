@@ -1066,6 +1066,39 @@ fn e2e_wire_v1_screen_shot_windows_and_input() {
         }
     }
 
+    // One subscription, then only delivery acknowledgements, including across
+    // the two-record flow-control window.
+    let mut b = Vec::new();
+    let req = ScreenRequest::Stream(subtty::screen::streaming::StreamOptions {
+        scale: 0.75, quality: 90, fps: 20, adaptive: true, tiles: true, dxgi: true, h264:true,
+    });
+    write_frame(&mut b, &Frame::ScreenReq(serde_json::to_string(&req).unwrap())).unwrap();
+    tx_queue.extend(b);
+    match step_until_frame(&mut tx_queue) {
+        Frame::ScreenFrame { width, height, real_width, real_height, jpeg, meta_json } => {
+            let meta: serde_json::Value = serde_json::from_str(&meta_json).unwrap();
+            assert_eq!(meta["sequence"], 1);
+            assert!(meta["tiles"].is_null());
+            assert_eq!(meta["transport"]["window"], 2);
+            assert_eq!(meta["transport"]["id"], 1);
+            assert_eq!(meta["period_us"], 50_000);
+            assert_eq!((width, height, real_width, real_height), (240, 135, 320, 180));
+            assert!(jpeg.starts_with(&[0xff, 0xd8]));
+        }
+        other => panic!("expected initial stream frame, got {other:?}"),
+    }
+    for i in 0..3 {
+        if i >= 1 {
+            let mut ack = Vec::new();
+            write_frame(&mut ack, &Frame::Pong).unwrap();
+            tx_queue.extend(ack);
+        }
+        let Frame::ScreenResp(json) = step_until_frame(&mut tx_queue) else {
+            panic!("static desktop must not resend the same JPEG");
+        };
+        assert_eq!(serde_json::from_str::<ScreenResponse>(&json).unwrap().unchanged, Some(true));
+    }
+
     stop.store(true, Ordering::Relaxed);
     let _ = agent_thread.join();
 }

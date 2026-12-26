@@ -24,6 +24,15 @@ mod linux;
 use linux as backend;
 
 mod stub;
+pub mod streaming;
+mod tiles;
+mod jpeg;
+#[cfg(any(windows,test))]
+mod avc;
+#[cfg(any(windows,test))]
+mod regions;
+pub(crate) mod latest;
+pub(crate) mod pace;
 
 fn use_stub() -> bool {
     std::env::var("SUBTTY_SCREEN_STUB").as_deref() == Ok("1")
@@ -32,6 +41,7 @@ fn use_stub() -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ScreenRequest {
+    Stream(streaming::StreamOptions),
     Shot {
         #[serde(default = "default_scale")]
         scale: f32,
@@ -306,11 +316,22 @@ pub fn scale_rgb(
 /// Encode an RGB24 buffer to JPEG in pure Rust using 4:4:4 chroma sampling (no subsampling)
 /// so Windows ClearType / small UI fonts remain sharp.
 pub fn encode_jpeg(rgb: &[u8], width: u16, height: u16, quality: u8) -> Result<Vec<u8>, String> {
+    encode_sampled(rgb, width, height, quality, SamplingFactor::F_1_1, ColorType::Rgb)
+}
+
+fn encode_sampled(
+    pixels: &[u8],
+    width: u16,
+    height: u16,
+    quality: u8,
+    sampling: SamplingFactor,
+    color: ColorType,
+) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity((width as usize * height as usize) / 3);
     let mut encoder = Encoder::new(&mut out, quality.clamp(10, 98));
-    encoder.set_sampling_factor(SamplingFactor::F_1_1);
+    encoder.set_sampling_factor(sampling);
     encoder
-        .encode(rgb, width, height, ColorType::Rgb)
+        .encode(pixels, width, height, color)
         .map_err(|e| format!("jpeg encode failed: {e}"))?;
     Ok(out)
 }
@@ -408,6 +429,7 @@ fn finalize_shot(
 pub fn handle_request(req: ScreenRequest) -> Result<Result<ShotResult, ScreenResponse>, String> {
     let stub_mode = use_stub();
     match req {
+        ScreenRequest::Stream(_) => Err("stream requires a dedicated session".into()),
         ScreenRequest::Shot {
             scale,
             quality,

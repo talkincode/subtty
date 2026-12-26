@@ -4,3 +4,4 @@ Cargo.lock
 config.json
 *.local.json
 .DS_Store
+/dist/

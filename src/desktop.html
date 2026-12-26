@@ -7,8 +7,9 @@
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body { background: #111318; color: #e6e8ec; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
-  header { display: flex; align-items: center; gap: 10px; padding: 8px 12px; background: #1a1d24; border-bottom: 1px solid #2b303b; font-size: 13px; flex-wrap: wrap; }
+  header { display: flex; align-items: center; gap: 7px; padding: 8px 12px; background: #1a1d24; border-bottom: 1px solid #2b303b; font-size: 13px; flex-wrap: wrap; }
   .badge { background: #262b36; padding: 3px 8px; border-radius: 5px; font-family: ui-monospace, monospace; font-size: 12px; }
+  #info { flex: 1 1 90px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .ok { color: #5eead4; }
   .err { color: #f87171; }
   button, select, input { background: #262b36; color: #e6e8ec; border: 1px solid #3a4150; border-radius: 5px; padding: 4px 8px; font-size: 12px; }
@@ -16,7 +17,7 @@
   button:hover { background: #323948; }
   #stage { flex: 1; display: flex; align-items: center; justify-content: center; overflow: auto; padding: 8px; }
   canvas { max-width: 100%; max-height: 100%; background: #000; border: 1px solid #2b303b; cursor: crosshair; outline: none; }
-  .spacer { flex: 1; }
+  @media (max-width: 1320px) { #info { order: 1; flex-basis: 100%; } }
 </style>
 </head>
 <body>
@@ -39,19 +40,25 @@
       <option value="95">95 (Max)</option>
     </select>
   </label>
+  <label title="Prefer Windows Desktop Duplication, with automatic GDI fallback"><input id="dxgi" type="checkbox" checked> DXGI</label>
+  <label title="Use Intel Quick Sync for motion with Adaptive and DXGI"><input id="h264" type="checkbox" checked> H.264</label>
+  <label title="Use motion compression and restore the selected quality after 300 ms"><input id="adaptive" type="checkbox" checked> Adaptive</label>
   <label>FPS
     <select id="fps">
       <option value="2">2</option>
-      <option value="5" selected>5</option>
+      <option value="5">5</option>
       <option value="10">10</option>
+      <option value="15" selected>15</option>
+      <option value="20">20</option>
+      <option value="25">25</option>
+      <option value="30">30</option>
     </select>
   </label>
   <button onclick="sendKey('win')">Win</button>
   <button onclick="sendKey('esc')">Esc</button>
   <button onclick="sendKey('alt+tab')">Alt+Tab</button>
   <button onclick="forceRefresh()">Refresh</button>
-  <span class="spacer"></span>
-  <input id="textBox" type="text" placeholder="Type/paste UTF-8 text..." style="width:190px">
+  <input id="textBox" type="text" placeholder="Type/paste UTF-8 text..." style="width:165px">
   <button onclick="sendTextBox()">Send Text</button>
 </header>
 <div id="stage">
@@ -67,9 +74,9 @@ const qualityEl = document.getElementById('quality');
 const fpsEl = document.getElementById('fps');
 const textBox = document.getElementById('textBox');
 
-let lastHash = '';
+const dxgiEl = document.getElementById('dxgi');
+const adaptiveEl = document.getElementById('adaptive');
 let spaceW = 1920, spaceH = 1080;
-let realW = 1920, realH = 1080;
 let dragging = false, dragStart = null;
 
 function mapCoords(e) {
@@ -79,13 +86,32 @@ function mapCoords(e) {
   return { x: Math.max(0, Math.min(spaceW - 1, x)), y: Math.max(0, Math.min(spaceH - 1, y)) };
 }
 
+// Responses and pictures travel on separate connections and can arrive in either order.
+const inputTimes = new Map(), painted = new Map();
+function pairInput(id, time, response) {
+  if (!Number.isSafeInteger(id) || !id) return;
+  const store=response?inputTimes:painted, other=response?painted:inputTimes;
+  if(other.has(id)) {
+    const elapsed=response?other.get(id)-time:time-other.get(id);
+    other.delete(id);
+    if(elapsed>=0 && elapsed<2000) canvas.dispatchEvent(new CustomEvent('subtty-input-frame',{detail:{generation:id,elapsed}}));
+  } else {
+    store.set(id,time);
+    if(store.size>64) store.delete(store.keys().next().value);
+  }
+}
 async function postInput(obj) {
   try {
-    await fetch('/input', {
+    const started=performance.now();
+    const reply=await fetch('/input', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(obj)
     });
+    if(reply.ok) {
+      const ack=await reply.json();
+      if(ack.ok) pairInput(ack.input_generation,started,true);
+    }
   } catch (err) {
     statusEl.textContent = 'input error';
     statusEl.className = 'badge err';
@@ -106,7 +132,6 @@ textBox.addEventListener('keydown', (e) => {
   if (e.key === 'Enter') { e.preventDefault(); sendTextBox(); }
 });
 
-function forceRefresh() { lastHash = ''; }
 
 canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 
@@ -157,56 +182,254 @@ canvas.addEventListener('keydown', (e) => {
   }
 });
 
-async function pollLoop() {
-  while (true) {
-    const t0 = performance.now();
-    const scale = scaleEl.value;
-    const quality = qualityEl.value;
-    const fps = parseInt(fpsEl.value, 10) || 5;
-    try {
-      const qs = new URLSearchParams({ scale, quality });
-      if (lastHash) qs.set('hash', lastHash);
-      const res = await fetch('/frame?' + qs.toString());
-      const dt = Math.round(performance.now() - t0);
-      if (res.status === 200) {
-        const w = parseInt(res.headers.get('X-Subtty-Width') || '0', 10);
-        const h = parseInt(res.headers.get('X-Subtty-Height') || '0', 10);
-        realW = parseInt(res.headers.get('X-Subtty-Real-Width') || w, 10);
-        realH = parseInt(res.headers.get('X-Subtty-Real-Height') || h, 10);
-        lastHash = res.headers.get('X-Subtty-Hash') || '';
-        const win = decodeURIComponent(res.headers.get('X-Subtty-Window') || '');
-        const blob = await res.blob();
-        const bmp = await createImageBitmap(blob);
-        if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
-          canvas.width = bmp.width;
-          canvas.height = bmp.height;
+let controller;
+let frames = [];
+function statusText(text, error = false) {
+  statusEl.textContent = text;
+  statusEl.className = error ? 'badge err' : 'badge ok';
+}
+
+const h264El = document.getElementById('h264');
+let videoFailed = false;
+async function canDecodeVideo() {
+  if (!window.isSecureContext || !window.VideoDecoder || !window.EncodedVideoChunk) return false;
+  try {
+    return (await VideoDecoder.isConfigSupported({codec:'avc1.424028', optimizeForLatency:true})).supported;
+  } catch { return false; }
+}
+class VideoStream {
+  close() {
+    if (this.decoder && this.decoder.state !== 'closed') this.decoder.close();
+    this.decoder = null;
+  }
+  async frame(data, meta, previous) {
+    if (meta.key) {
+      this.close();
+      let codec;
+      for (let i=0; i+6<data.length; ++i) {
+        if (!data[i] && !data[i+1] && data[i+2]===1 && (data[i+3]&31)===7) {
+          codec = 'avc1.' + Array.from(data.slice(i+4,i+7), v=>v.toString(16).padStart(2,'0')).join('');
+          break;
         }
-        spaceW = bmp.width;
-        spaceH = bmp.height;
-        ctx.drawImage(bmp, 0, 0);
-        bmp.close();
-        statusEl.textContent = `live (${dt}ms, ${Math.round(blob.size / 1024)}KB)`;
-        statusEl.className = 'badge ok';
-        infoEl.textContent = `${realW}x${realH}` + (win ? ` | ${win}` : '');
-      } else if (res.status === 204) {
-        statusEl.textContent = `idle (${dt}ms)`;
-        statusEl.className = 'badge ok';
-      } else {
-        const txt = await res.text();
-        statusEl.textContent = 'error: ' + txt.slice(0, 60);
-        statusEl.className = 'badge err';
       }
-    } catch (err) {
-      statusEl.textContent = 'disconnected';
-      statusEl.className = 'badge err';
-      await new Promise(r => setTimeout(r, 1000));
+      if (!codec) throw Error('missing AVC parameters');
+      this.decoder = new VideoDecoder({
+        output: frame => { if (this.resolve) this.resolve(frame); else frame.close(); },
+        error: err => this.reject?.(err)
+      });
+      this.decoder.configure({codec, optimizeForLatency:true});
+    } else if (!this.decoder || !Number.isSafeInteger(previous) || previous+1!==meta.sequence) {
+      throw Error('missing AVC reference');
     }
-    const wait = Math.max(30, Math.round(1000 / fps) - (performance.now() - t0));
-    await new Promise(r => setTimeout(r, wait));
+    let timer;
+    try {
+      return await new Promise((resolve,reject)=>{
+        this.resolve=resolve;
+        this.reject=reject;
+        timer=setTimeout(()=>reject(Error('video decoder timeout')),1200);
+        this.decoder.decode(new EncodedVideoChunk({
+          type:meta.key?'key':'delta',timestamp:Math.round(performance.now()*1000),data
+        }));
+      });
+    } finally {
+      clearTimeout(timer);
+      this.resolve=this.reject=null;
+    }
   }
 }
 
-pollLoop();
+async function draw(blob, width, height, win, mode, signal, meta, video, previous) {
+  const decodeStart = performance.now();
+  const avc = meta?.codec === 'h264';
+  const bmp = avc ? await video.frame(blob,meta,previous) : await createImageBitmap(blob);
+  const imageW = avc ? bmp.displayWidth : bmp.width;
+  const imageH = avc ? bmp.displayHeight : bmp.height;
+  const payloadBytes = avc ? blob.byteLength : blob.size;
+  try {
+    if (signal.aborted) return;
+    const patch = meta?.tiles;
+    if (meta?.timing_us) {
+      const t = meta.timing_us, net = meta.transport;
+      const decode = Math.round((performance.now() - decodeStart) * 1000);
+      const ms = us => (us / 1000).toFixed(1);
+      const lines = [
+        `Capture ${ms(t.capture)} ms · Detect ${ms(t.detect)} ms · Scale ${ms(t.scale)} ms · Encode ${ms(t.encode)} ms`,
+        `Decode ${ms(decode)} ms · Skipped ${meta.skipped || 0}`
+      ];
+      if (meta.encoder) lines.push(avc ? 'Intel Quick Sync · ' + meta.bitrate / 1000000 + ' Mbps target' : 'JPEG ' + meta.encoder);
+      if (avc && meta.pipeline_depth) lines.push((meta.gpu_input ? 'D3D11 NV12' : 'CPU NV12') + ' · Submit ' + ms(meta.submit_us) + ' ms · Pending ' + meta.pipeline_depth);
+      if (meta.qsv_failed) lines.push('Hardware encoder unavailable · JPEG fallback');
+      if (net?.byte_limit) lines.push('In flight ' + net.flight_bytes + ' / ' + net.byte_limit + ' B · Payload ' + ((net.payload_bps ?? net.jpeg_bps) / 1048576).toFixed(2) + ' MiB/s');
+      if (meta.dxgi?.skipped_bgra) lines.push('GPU motion sample 160×90 · BGRA readback skipped');
+      if (meta.dxgi?.reused) lines.push('NV12 texture reused');
+      if (meta.dxgi?.gpu_scale) lines.push('D3D11 video scaling');
+      if (meta.dxgi) lines.push('DXGI #' + meta.dxgi.serial + ' · Dirty ' + meta.dxgi.dirty + ' · Moves ' + meta.dxgi.moves);
+      if (meta.dib_frame) lines.push('BGRA DIB #' + meta.dib_frame);
+      if (meta.buffer_slot !== undefined) lines.push(`Buffer ${meta.buffer_slot ? 'B' : 'A'} · Overlap ${ms(t.overlap)} ms`);
+      if (net) {
+        lines.push(`Frame ${net.id} · Wait ${ms(net.wait_us)} ms · Receive ${ms(net.read_us)} ms`);
+        lines.push(`In flight ${net.in_flight} · Window ${net.window} · Target ${ms(meta.period_us)} ms` + (net.priority ? ' · Input refresh' : ''));
+        const ack = net.acks.at(-1);
+        if (ack) lines.push(`Frame ${ack.id} · TCP enqueue ${ms(ack.tcp_us)} ms · Viewer ACK ${ms(ack.ack_us)} ms`);
+      }
+      statusEl.title = lines.join('\n');
+      canvas.dispatchEvent(new CustomEvent('subtty-frame', {detail: {
+        ...t, refreshSkips:meta.refresh_skips, inputGeneration:meta.input_generation, inputChangeUs:meta.input_change_us, payloadBytes, codec: meta.codec, key: meta.key, bitrate: meta.bitrate, qsvFailed:meta.qsv_failed, gpuInput:meta.gpu_input, gpuFailed:meta.gpu_failed, pipelineDepth:meta.pipeline_depth, submitUs:meta.submit_us, encoder: meta.encoder, dxgi: meta.dxgi, tiles: patch, decode, transport: net, staleInput: meta.stale_input, period: meta.period_us, intervalUs: meta.interval_us, bufferSlot: meta.buffer_slot,
+        nativeScaled: meta.native_scaled, dibFrame: meta.dib_frame, skipped: meta.skipped || 0, quality: meta.quality
+      }}));
+    }
+    if (patch) {
+      const {ids, cols} = patch;
+      const nx = Math.ceil(spaceW / 128), count = nx * Math.ceil(spaceH / 128);
+      if (!Array.isArray(ids) || !ids.length || cols !== Math.min(ids.length, 8) ||
+          imageW !== cols * 128 || imageH !== Math.ceil(ids.length / cols) * 128 ||
+          !ids.every((id,i) => Number.isInteger(id) && id >= 0 && id < count && (!i || id > ids[i-1]))) {
+        throw Error('invalid tile atlas');
+      }
+      ids.forEach((id,i) => {
+        const x = id % nx * 128, y = Math.floor(id / nx) * 128;
+        const w = Math.min(128, spaceW - x), h = Math.min(128, spaceH - y);
+        ctx.drawImage(bmp, i % cols * 128, Math.floor(i / cols) * 128, w, h, x, y, w, h);
+      });
+      mode += ' · ' + ids.length + ' tiles';
+    } else {
+      if (canvas.width !== imageW || canvas.height !== imageH) {
+        canvas.width = imageW;
+        canvas.height = imageH;
+      }
+      spaceW = imageW;
+      spaceH = imageH;
+      ctx.drawImage(bmp, 0, 0);
+    }
+    const now = performance.now();
+    if(meta?.input_change_us!=null) pairInput(meta.input_generation,now,false);
+    frames = frames.filter(t => t > now - 1000);
+    frames.push(now);
+    if (meta?.dxgi) mode = 'DXGI · ' + mode;
+    else if (meta?.dib_frame) mode = 'GDI · ' + mode;
+    statusText(`${mode} · ${frames.length} fps · ${Math.round(payloadBytes / 1024)} KiB`);
+    infoEl.textContent = `${width}×${height}` + (win ? ' | ' + win : '');
+    infoEl.title = infoEl.textContent;
+  } finally {
+    bmp.close();
+  }
+}
+
+async function stream(qs, signal) {
+  qs.set('tiles', '1');
+  qs.set('dxgi', dxgiEl.checked ? '1' : '0');
+  const useVideo = h264El.checked && !videoFailed && dxgiEl.checked && adaptiveEl.checked && await canDecodeVideo();
+  if (useVideo) qs.set('h264','1');
+  const video = new VideoStream();
+  let sequence = null;
+  const res = await fetch('/stream?' + qs, { signal });
+  if (res.status === 501) return poll(qs, signal);
+  if (!res.ok) throw Error('stream unavailable');
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let chunk = new Uint8Array();
+  // HTTP chunks can split a header or contain several complete records.
+  async function take(size) {
+    const out = new Uint8Array(size);
+    let pos = 0;
+    while (pos < size) {
+      if (!chunk.length) {
+        const { value, done } = await reader.read();
+        if (done) throw Error('stream closed');
+        chunk = value;
+      }
+      const n = Math.min(size - pos, chunk.length);
+      out.set(chunk.subarray(0, n), pos);
+      chunk = chunk.subarray(n);
+      pos += n;
+    }
+    return out;
+  }
+  try {
+    while (!signal.aborted) {
+      const header = new DataView((await take(5)).buffer);
+      const type = header.getUint8(0), len = header.getUint32(1);
+      if (len > 8 * 1024 * 1024) throw Error('oversized record');
+      const data = await take(len);
+      if (type === 0x31) {
+        const reply = JSON.parse(decoder.decode(data));
+        if (!reply.unchanged) throw Error(reply.error || 'capture failed');
+        statusText('idle');
+        continue;
+      }
+      if (type !== 0x32 || len < 10) throw Error('invalid frame');
+      const view = new DataView(data.buffer);
+      const end = 10 + view.getUint16(8);
+      if (end >= len) throw Error('invalid metadata');
+      const meta = JSON.parse(decoder.decode(data.subarray(10, end)));
+      if (meta.tiles && (!Number.isSafeInteger(sequence) || meta.tiles.base !== sequence ||
+          meta.sequence !== sequence + 1 || view.getUint16(0) !== canvas.width || view.getUint16(2) !== canvas.height)) {
+        throw Error('missing tile base');
+      }
+      if (meta.codec === 'h264') {
+        try {
+          if (!useVideo || meta.tiles) throw Error('invalid video mode');
+          await draw(data.subarray(end), view.getUint16(4), view.getUint16(6), meta.active_window,
+            meta.gpu_input ? 'H.264 QSV GPU' : 'H.264 QSV', signal, meta, video, sequence);
+        } catch (err) {
+          if (!signal.aborted) {videoFailed=true;h264El.checked=false;}
+          throw err;
+        }
+      } else {
+        video.close();
+        const blob = new Blob([data.subarray(end)], {type:'image/jpeg'});
+        await draw(blob, view.getUint16(4), view.getUint16(6), meta.active_window,
+          (meta.moving ? 'motion' : 'live') + ' q' + meta.quality, signal, meta);
+      }
+      sequence = meta.sequence;
+    }
+  } finally {
+    video.close();
+    await reader.cancel().catch(() => {});
+  }
+}
+
+async function poll(qs, signal) {
+  while (!signal.aborted) {
+    const start = performance.now();
+    const res = await fetch('/frame?' + qs, { signal });
+    if (res.status === 204) {
+      statusText('idle · polling');
+    } else if (res.ok) {
+      const get = key => res.headers.get('X-Subtty-' + key);
+      await draw(await res.blob(), get('Real-Width'), get('Real-Height'),
+        decodeURIComponent(get('Window') || ''), 'polling', signal);
+      qs.set('hash', get('Hash'));
+    } else {
+      throw Error('capture failed');
+    }
+    await new Promise(r => setTimeout(r, Math.max(30, 1000 / Number(qs.get('fps')) - (performance.now() - start))));
+  }
+}
+
+async function forceRefresh() {
+  controller?.abort();
+  controller = new AbortController();
+  const { signal } = controller;
+  frames = [];
+  statusText('connecting…');
+  while (!signal.aborted) {
+    const qs = new URLSearchParams({scale: scaleEl.value, quality: qualityEl.value,
+      fps: fpsEl.value, adaptive: adaptiveEl.checked ? '1' : '0'});
+    try {
+      await stream(qs, signal);
+    } catch (err) {
+      if (signal.aborted) return;
+      statusText(String(err.message).slice(0, 60) + ' · retrying', true);
+      await new Promise(r => setTimeout(r, 1000));
+    }
+  }
+}
+
+for (const el of [scaleEl, qualityEl, fpsEl, adaptiveEl, dxgiEl]) el.addEventListener('change', forceRefresh);
+h264El.addEventListener('change',()=>{videoFailed=false;forceRefresh()});
+window.addEventListener('pagehide', () => controller?.abort());
+window.addEventListener('pageshow', forceRefresh);
 </script>
 </body>
 </html>

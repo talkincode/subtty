@@ -179,6 +179,14 @@ pub fn write_frame<W: Write>(w: &mut W, frame: &Frame) -> io::Result<()> {
     let mut header = [0u8; 5];
     header[0] = msg_type;
     header[1..5].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+    // Keep small control records in one TCP write even with NODELAY.
+    if matches!(msg_type, MSG_SCREEN_REQ | MSG_SCREEN_RESP) && payload.len() <= 1024 {
+        let mut record = [0u8; 1029];
+        record[..5].copy_from_slice(&header);
+        record[5..5 + payload.len()].copy_from_slice(&payload);
+        w.write_all(&record[..5 + payload.len()])?;
+        return w.flush();
+    }
     w.write_all(&header)?;
     if !payload.is_empty() {
         w.write_all(&payload)?;

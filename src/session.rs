@@ -525,6 +525,7 @@ fn handle_file_get(stream: &mut ChannelStream, remote_path: &str, peer: &str, de
 fn audit_screen_op(req: &crate::screen::ScreenRequest) -> (&'static str, String) {
     use crate::screen::ScreenRequest;
     match req {
+        ScreenRequest::Stream(opts) => ("screen_stream", format!("fps={} adaptive={}", opts.fps, opts.adaptive)),
         ScreenRequest::Shot { window, crop, .. } => {
             ("screen_shot", format!("window={window:?} crop={crop:?}"))
         }
@@ -600,7 +601,42 @@ fn handle_screen_session(
                     unreachable!()
                 };
                 let parsed_req = serde_json::from_str::<ScreenRequest>(json);
+                if let Ok(req @ ScreenRequest::Stream(opts)) = &parsed_req {
+                    let (op, detail) = audit_screen_op(req);
+                    stream.set_interactive(true);
+                    let pace=crate::screen::pace::Pace::register();
+                    crate::screen::latest::relay(stream, opts.fps, &pace, |publish| {
+                        let mut first = true;
+                        let mut emit = |reply: Frame| {
+                            if first {
+                                audit.log(peer, op, &detail, matches!(reply, Frame::ScreenFrame { .. }));
+                                first = false;
+                            }
+                            publish(reply)
+                        };
+                        #[cfg(windows)]
+                        if let Some(h) = helper.as_mut() {
+                            match h.exchange(&frame) {
+                                Ok(mut next) => {
+                                    if h.feedback(&pace).is_err() { return; }
+                                    while emit(next).is_ok() {
+                                        let Ok(frame) = h.next_frame() else { break };
+                                        next = frame;
+                                    }
+                                }
+                                Err(_) => audit.log(peer, op, &detail, false),
+                            }
+                            return;
+                        }
+                        let _ = crate::screen::streaming::run(Arc::clone(&pace),opts.clone(), &mut emit);
+                    });
+                    return;
+                }
 
+                let input = matches!(&parsed_req, Ok(ScreenRequest::Click { .. } | ScreenRequest::Move { .. }
+                    | ScreenRequest::Drag { .. } | ScreenRequest::Scroll { .. } | ScreenRequest::Type { .. }
+                    | ScreenRequest::Key { .. } | ScreenRequest::Focus { .. }));
+                stream.set_interactive(input);
                 #[cfg(windows)]
                 if let Some(ref mut h) = helper {
                     let audit_meta = parsed_req.as_ref().ok().map(audit_screen_op);
@@ -613,6 +649,10 @@ fn handle_screen_session(
                                     .unwrap_or(false),
                                 _ => false,
                             };
+                            let mut reply = reply;
+                            if input && ok {
+                                if let Frame::ScreenResp(json) = &mut reply { tag_screen_input(json); }
+                            }
                             if let Some((op, detail)) = audit_meta {
                                 audit.log(peer, op, &detail, ok);
                             }
@@ -686,8 +726,9 @@ fn handle_screen_session(
                         }
                     }
                     Ok(Err(resp)) => {
+                        let mut resp_json = serde_json::to_string(&resp).unwrap();
+                        if input && resp.ok { tag_screen_input(&mut resp_json); }
                         audit.log(peer, audit_op, &audit_detail, resp.ok);
-                        let resp_json = serde_json::to_string(&resp).unwrap();
                         if write_frame(stream, &Frame::ScreenResp(resp_json)).is_err() {
                             break;
                         }
@@ -713,5 +754,14 @@ fn handle_screen_session(
 
     if debug {
         eprintln!("[INFO] [{peer}] screen/desktop session ended");
+    }
+}
+
+// Additive metadata keeps older screen clients and helpers compatible.
+fn tag_screen_input(json: &mut String) {
+    let generation = crate::screen::pace::input_applied();
+    if let Ok(mut value) = serde_json::from_str::<serde_json::Map<String,serde_json::Value>>(json) {
+        value.insert("input_generation".into(), generation.into());
+        *json = serde_json::Value::Object(value).to_string();
     }
 }

@@ -234,6 +234,18 @@ impl Session1Helper {
 
     pub fn exchange(&mut self, req: &Frame) -> io::Result<Frame> {
         write_frame(&mut self.stdin, req)?;
+        self.next_frame()
+    }
+
+    pub(crate) fn feedback(&self, pace: &std::sync::Arc<super::pace::Pace>) -> io::Result<()> {
+        use std::os::windows::io::BorrowedHandle;
+        // The helper owns the write end for this borrow; duplicate it for the
+        // feedback thread only after the complete stream request was written.
+        let pipe = unsafe { BorrowedHandle::borrow_raw(self.stdin.0) };
+        pace.forward(pipe.try_clone_to_owned()?.into())
+    }
+
+    pub fn next_frame(&mut self) -> io::Result<Frame> {
         read_frame(&mut self.stdout)
     }
 }

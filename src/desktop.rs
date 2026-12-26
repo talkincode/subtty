@@ -1,6 +1,6 @@
 //! Minimal local HTTP bridge for `subtty desktop` (browser `<canvas>` viewer).
 //!
-//! Zero external HTTP/WebSocket dependencies: opens one persistent authenticated
+//! Zero external HTTP/WebSocket dependencies: keeps a dedicated authenticated stream separate from the input
 //! `SessionMode::Screen` TCP connection to the remote host and serves an embedded
 //! single-page HTML viewer on `127.0.0.1:<port>`.
 
@@ -143,7 +143,78 @@ fn parse_query_param(query: &str, key: &str) -> Option<String> {
     None
 }
 
+fn stream_http(
+    mut browser: TcpStream,
+    conn: Arc<Mutex<RemoteConn>>,
+    query: &str,
+) -> std::io::Result<()> {
+    use crate::screen::streaming::StreamOptions;
+    let options = StreamOptions {
+        scale: parse_query_param(query, "scale")
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|s| s.is_finite())
+            .unwrap_or(1.0)
+            .clamp(0.2, 1.0),
+        quality: parse_query_param(query, "quality")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(90),
+        fps: parse_query_param(query, "fps")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(15),
+        h264: parse_query_param(query, "h264").as_deref() == Some("1"),
+        dxgi: parse_query_param(query, "dxgi").as_deref() == Some("1"),
+        tiles: parse_query_param(query, "tiles").as_deref() == Some("1"),
+        adaptive: parse_query_param(query, "adaptive").as_deref() != Some("0"),
+    };
+    let (target, key, timeout, debug) = {
+        let c = conn.lock().unwrap();
+        (c.target.clone(), c.auth_key, c.timeout_secs, c.debug)
+    };
+    let mut remote = connect_screen_session(&target, key, timeout.or(Some(15)), debug)
+        .map_err(std::io::Error::other)?;
+    remote.set_nodelay(true)?;
+    browser.set_write_timeout(Some(std::time::Duration::from_secs(5)))?;
+    browser.set_nodelay(true)?;
+    let json = serde_json::to_string(&ScreenRequest::Stream(options))?;
+    write_frame(&mut remote, &Frame::ScreenReq(json))?;
+    let mut first = true;
+    loop {
+        // Start at the first available byte to exclude idle capture time.
+        remote.peek(&mut [0u8; 1])?;
+        let started = std::time::Instant::now();
+        let mut frame = read_frame(&mut remote)?;
+        let read_us = started.elapsed().as_micros() as u64;
+        if let Frame::ScreenFrame { meta_json, .. } = &mut frame {
+            let mut meta: serde_json::Value = serde_json::from_str(meta_json)?;
+            if let Some(transport) = meta.get_mut("transport").and_then(|v| v.as_object_mut()) {
+                transport.insert("read_us".into(),read_us.into());
+                *meta_json=meta.to_string();
+            }
+        }
+        if let Frame::ScreenResp(json) = &frame {
+            let resp: ScreenResponse = serde_json::from_str(json)?;
+            if first
+                && resp
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("unknown variant"))
+            {
+                return browser.write_all(b"HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        } else if !matches!(frame, Frame::ScreenFrame { .. }) {
+            return Err(std::io::Error::other("unexpected screen stream record"));
+        }
+        if first {
+            browser.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n")?;
+            first = false;
+        }
+        write_frame(&mut browser, &frame)?;
+        write_frame(&mut remote, &Frame::Pong)?;
+    }
+}
+
 fn handle_http(mut stream: TcpStream, conn: Arc<Mutex<RemoteConn>>) -> std::io::Result<()> {
+    stream.set_nodelay(true)?;
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut req_line = String::new();
@@ -186,6 +257,7 @@ fn handle_http(mut stream: TcpStream, conn: Arc<Mutex<RemoteConn>>) -> std::io::
             )?;
             stream.write_all(body)?;
         }
+        ("GET", "/stream") => return stream_http(stream, conn, query),
         ("GET", "/frame") => {
             let scale: f32 = parse_query_param(query, "scale")
                 .and_then(|v| v.parse().ok())
@@ -280,6 +352,9 @@ fn handle_http(mut stream: TcpStream, conn: Arc<Mutex<RemoteConn>>) -> std::io::
                 reader.read_exact(&mut body)?;
             }
             let req: ScreenRequest = match serde_json::from_slice(&body) {
+                Ok(ScreenRequest::Stream(_)) => {
+                    return stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                }
                 Ok(r) => r,
                 Err(e) => {
                     let msg = format!("bad json: {e}");

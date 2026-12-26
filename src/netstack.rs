@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 pub const MAX_CONCURRENT_SESSIONS: usize = 8;
 const TCP_RX_BUF: usize = 262144;
-const TCP_TX_BUF: usize = 262144;
+const TCP_TX_BUF: usize = 512 * 1024;
 const TCP_RECV_SCRATCH: usize = 32768;
 const UDP_SOCK_BUF: usize = 4 * 1024 * 1024;
 const UDP_SOCK_BUF_CANDIDATES: [i32; 4] = [
@@ -64,6 +64,8 @@ const TCP_CONGESTION: CongestionControl = CongestionControl::Reno;
 fn arm_listener(sock: &mut TcpSocket<'_>, port: u16) -> Result<(), smoltcp::socket::tcp::ListenError> {
     if !sock.is_open() {
         sock.set_congestion_control(TCP_CONGESTION);
+        sock.set_nagle_enabled(true);
+        sock.set_ack_delay(Some(SmolDuration::from_millis(10)));
         // Reap sessions whose peer vanished (otherwise `active_sessions` lingers).
         sock.set_keep_alive(Some(SmolDuration::from_secs(TCP_KEEPALIVE_SECS)));
         sock.set_timeout(Some(SmolDuration::from_secs(TCP_TIMEOUT_SECS)));
@@ -178,16 +180,60 @@ pub struct NetStats {
     pub active_sessions: AtomicU64,
 }
 
+type Received = (Vec<u8>, Instant);
+type Outbound = (Vec<u8>, Option<Sender<Instant>>);
+
 /// A `Read + Write` stream backed by channels to the `smoltcp` reactor loop.
 pub struct ChannelStream {
-    rx: Receiver<Vec<u8>>,
-    tx: Sender<Vec<u8>>,
+    interactive: Arc<AtomicBool>,
+    rx: Receiver<Received>,
+    received_at: Instant,
+    tx: Sender<Outbound>,
     pending: Vec<u8>,
     pos: usize,
     peer_addr: String,
 }
 
 impl ChannelStream {
+    pub(crate) fn set_interactive(&self, enabled: bool) {
+        self.interactive.store(enabled, Ordering::Relaxed);
+    }
+
+    // A streaming viewer returns one empty Pong per record. Bound the wait even
+    // if a viewer stops reading without closing the TCP connection.
+    pub(crate) fn queue_screen(&self, bytes: Vec<u8>) -> io::Result<Receiver<Instant>> {
+        let (tx, rx) = mpsc::channel();
+        self.tx.send((bytes, Some(tx))).map_err(|_| io::ErrorKind::BrokenPipe)?;
+        Ok(rx)
+    }
+
+    pub(crate) fn screen_ack(&mut self, block: bool) -> io::Result<Option<Instant>> {
+        if !block && self.pos == self.pending.len() {
+            match self.rx.try_recv() {
+                Ok((bytes, at)) => {
+                    self.pending = bytes;
+                    self.received_at = at;
+                    self.pos = 0;
+                }
+                Err(TryRecvError::Empty) => return Ok(None),
+                Err(TryRecvError::Disconnected) => return Err(io::ErrorKind::BrokenPipe.into()),
+            }
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        for expected in [crate::protocol::MSG_PONG, 0, 0, 0, 0] {
+            if self.pos == self.pending.len() {
+                (self.pending, self.received_at) = self.rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                    .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "screen viewer stopped"))?;
+                self.pos = 0;
+            }
+            if self.pending.get(self.pos) != Some(&expected) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "expected screen ack"));
+            }
+            self.pos += 1;
+        }
+        Ok(Some(self.received_at))
+    }
+
     pub fn peer_addr(&self) -> &str {
         &self.peer_addr
     }
@@ -200,7 +246,7 @@ impl ChannelStream {
 }
 
 pub struct ChannelWriter {
-    tx: Sender<Vec<u8>>,
+    tx: Sender<Outbound>,
 }
 
 impl Write for ChannelWriter {
@@ -209,7 +255,7 @@ impl Write for ChannelWriter {
             return Ok(0);
         }
         self.tx
-            .send(buf.to_vec())
+            .send((buf.to_vec(), None))
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "tcp session closed"))?;
         Ok(buf.len())
     }
@@ -233,7 +279,8 @@ impl Read for ChannelStream {
         }
 
         match self.rx.recv() {
-            Ok(chunk) => {
+            Ok((chunk, at)) => {
+                self.received_at = at;
                 if chunk.is_empty() {
                     return Ok(0);
                 }
@@ -256,7 +303,7 @@ impl Write for ChannelStream {
             return Ok(0);
         }
         self.tx
-            .send(buf.to_vec())
+            .send((buf.to_vec(), None))
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "tcp session closed"))?;
         Ok(buf.len())
     }
@@ -382,11 +429,13 @@ impl Device for TunnelDevice {
 }
 
 struct SessionSlot {
+    interactive: Arc<AtomicBool>,
     handle: SocketHandle,
     attached: bool,
-    to_worker: Option<Sender<Vec<u8>>>,
-    from_worker: Option<Receiver<Vec<u8>>>,
+    to_worker: Option<Sender<Received>>,
+    from_worker: Option<Receiver<Outbound>>,
     tx_pending: VecDeque<u8>,
+    tx_marks: VecDeque<(usize, Sender<Instant>)>,
 }
 
 pub struct ReactorConfig {
@@ -472,9 +521,11 @@ where
         slots.push(SessionSlot {
             handle,
             attached: false,
+            interactive: Arc::default(),
             to_worker: None,
             from_worker: None,
             tx_pending: VecDeque::new(),
+            tx_marks: VecDeque::new(),
         });
     }
 
@@ -566,6 +617,7 @@ where
                 slot.to_worker = Some(to_worker_tx);
                 slot.from_worker = Some(from_worker_rx);
                 slot.tx_pending.clear();
+                slot.tx_marks.clear();
                 stats.tcp_accepted.fetch_add(1, Ordering::Relaxed);
                 stats.active_sessions.fetch_add(1, Ordering::Relaxed);
 
@@ -573,8 +625,11 @@ where
                     eprintln!("[INFO] TCP session accepted from {peer}");
                 }
 
+                slot.interactive = Arc::default();
                 let stream = ChannelStream {
+                    interactive: slot.interactive.clone(),
                     rx: to_worker_rx,
+                    received_at: Instant::now(),
                     tx: from_worker_tx,
                     pending: Vec::new(),
                     pos: 0,
@@ -585,13 +640,18 @@ where
             }
 
             if slot.attached {
+                let interactive = slot.interactive.load(Ordering::Relaxed);
+                if sock.nagle_enabled() == interactive {
+                    sock.set_nagle_enabled(!interactive);
+                    sock.set_ack_delay((!interactive).then(|| SmolDuration::from_millis(10)));
+                }
                 // Socket RX -> Worker
                 if sock.can_recv() {
                     if let Ok(n) = sock.recv_slice(&mut tcp_rx_scratch) {
                         if n > 0 {
                             did_work = true;
                             if let Some(ref tx) = slot.to_worker {
-                                if tx.send(tcp_rx_scratch[..n].to_vec()).is_err() {
+                                if tx.send((tcp_rx_scratch[..n].to_vec(), Instant::now())).is_err() {
                                     sock.close();
                                 }
                             }
@@ -611,8 +671,11 @@ where
                 if let Some(ref rx) = slot.from_worker {
                     loop {
                         match rx.try_recv() {
-                            Ok(chunk) => {
+                            Ok((chunk, stamp)) => {
                                 slot.tx_pending.extend(chunk);
+                                if let Some(stamp) = stamp {
+                                    slot.tx_marks.push_back((slot.tx_pending.len(), stamp));
+                                }
                                 did_work = true;
                             }
                             Err(TryRecvError::Empty) => break,
@@ -632,6 +695,12 @@ where
                     match sock.send_slice(a) {
                         Ok(sent) if sent > 0 => {
                             slot.tx_pending.drain(..sent);
+                            // Stamp the final byte accepted by smoltcp, not the worker send.
+                            while slot.tx_marks.front().is_some_and(|(n, _)| *n <= sent) {
+                                let (_, done) = slot.tx_marks.pop_front().unwrap();
+                                let _ = done.send(Instant::now());
+                            }
+                            for (n, _) in &mut slot.tx_marks { *n -= sent; }
                             did_work = true;
                         }
                         _ => break,
@@ -648,6 +717,7 @@ where
                     slot.to_worker = None;
                     slot.from_worker = None;
                     slot.tx_pending.clear();
+                    slot.tx_marks.clear();
                     stats.active_sessions.fetch_sub(1, Ordering::Relaxed);
                     if cfg.debug {
                         eprintln!("[INFO] TCP session closed; slot re-listening on :{}", cfg.listen_port);

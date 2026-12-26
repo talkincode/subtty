@@ -1594,6 +1594,11 @@ fn cmd_screen_helper() -> Result<(), String> {
                         continue;
                     }
                 };
+                if let ScreenRequest::Stream(opts) = req {
+                    drop(stdin);
+                    return subtty::screen::streaming::run_helper(opts, |frame| write_frame(&mut stdout, &frame))
+                        .map_err(|e| e.to_string());
+                }
                 let reply = match handle_request(req) {
                     Ok(Ok(ShotResult::Unchanged { hash })) => Frame::ScreenResp(
                         serde_json::to_string(&ScreenResponse::unchanged(hash)).unwrap(),
