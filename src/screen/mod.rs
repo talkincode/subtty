@@ -1,6 +1,6 @@
 //! Agent-native & lightweight ops desktop screen capture, window enumeration, and input injection.
 
-use jpeg_encoder::{ColorType, Encoder};
+use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 use serde::{Deserialize, Serialize};
 
 #[cfg(windows)]
@@ -84,7 +84,7 @@ fn default_scale() -> f32 {
     1.0
 }
 fn default_quality() -> u8 {
-    75
+    88
 }
 fn default_button() -> String {
     "left".to_string()
@@ -171,7 +171,7 @@ pub fn fast_frame_hash(rgb: &[u8]) -> u64 {
     h
 }
 
-/// Downscale an RGB24 image using nearest-neighbor/box sampling when `scale < 1.0`.
+/// Downscale an RGB24 image using bilinear filtering when `scale < 1.0` so small UI text stays legible.
 pub fn scale_rgb(
     src: &[u8],
     src_w: u16,
@@ -190,26 +190,53 @@ pub fn scale_rgb(
     let dw = dst_w as usize;
     let dh = dst_h as usize;
 
+    let x_ratio = (sw - 1) as f32 / (dw - 1).max(1) as f32;
+    let y_ratio = (sh - 1) as f32 / (dh - 1).max(1) as f32;
+
     for y in 0..dh {
-        let sy = (y * sh) / dh;
-        let src_row = sy * sw * 3;
+        let fy = y as f32 * y_ratio;
+        let y0 = (fy as usize).min(sh - 1);
+        let y1 = (y0 + 1).min(sh - 1);
+        let wy = fy - y0 as f32;
+        let row0 = y0 * sw * 3;
+        let row1 = y1 * sw * 3;
         let dst_row = y * dw * 3;
+
         for x in 0..dw {
-            let sx = (x * sw) / dw;
-            let si = src_row + sx * 3;
+            let fx = x as f32 * x_ratio;
+            let x0 = (fx as usize).min(sw - 1);
+            let x1 = (x0 + 1).min(sw - 1);
+            let wx = fx - x0 as f32;
+
+            let i00 = row0 + x0 * 3;
+            let i10 = row0 + x1 * 3;
+            let i01 = row1 + x0 * 3;
+            let i11 = row1 + x1 * 3;
             let di = dst_row + x * 3;
-            dst[di] = src[si];
-            dst[di + 1] = src[si + 1];
-            dst[di + 2] = src[si + 2];
+
+            let w00 = (1.0 - wx) * (1.0 - wy);
+            let w10 = wx * (1.0 - wy);
+            let w01 = (1.0 - wx) * wy;
+            let w11 = wx * wy;
+
+            for c in 0..3 {
+                let v = src[i00 + c] as f32 * w00
+                    + src[i10 + c] as f32 * w10
+                    + src[i01 + c] as f32 * w01
+                    + src[i11 + c] as f32 * w11;
+                dst[di + c] = v.round().clamp(0.0, 255.0) as u8;
+            }
         }
     }
     (dst, dst_w, dst_h)
 }
 
-/// Encode an RGB24 buffer to JPEG in pure Rust.
+/// Encode an RGB24 buffer to JPEG in pure Rust using 4:4:4 chroma sampling (no subsampling)
+/// so Windows ClearType / small UI fonts remain sharp.
 pub fn encode_jpeg(rgb: &[u8], width: u16, height: u16, quality: u8) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity((width as usize * height as usize) / 4);
-    let encoder = Encoder::new(&mut out, quality.clamp(10, 95));
+    let mut out = Vec::with_capacity((width as usize * height as usize) / 3);
+    let mut encoder = Encoder::new(&mut out, quality.clamp(10, 98));
+    encoder.set_sampling_factor(SamplingFactor::F_1_1);
     encoder
         .encode(rgb, width, height, ColorType::Rgb)
         .map_err(|e| format!("jpeg encode failed: {e}"))?;

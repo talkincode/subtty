@@ -189,10 +189,10 @@ fn handle_http(mut stream: TcpStream, conn: Arc<Mutex<RemoteConn>>) -> std::io::
         ("GET", "/frame") => {
             let scale: f32 = parse_query_param(query, "scale")
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(0.75);
+                .unwrap_or(1.0);
             let quality: u8 = parse_query_param(query, "quality")
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(70);
+                .unwrap_or(90);
             let hash: Option<u64> =
                 parse_query_param(query, "hash").and_then(|v| v.parse().ok());
 

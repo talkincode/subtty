@@ -1,6 +1,6 @@
 [package]
 name = "subtty"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 description = "Ultra-lightweight Windows remote CLI & ConPTY agent over Subnetra Wire v1"
 license = "MIT"

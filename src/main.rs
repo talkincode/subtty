@@ -495,7 +495,7 @@ fn cmd_screen(args: &[String]) -> Result<i32, String> {
     let mut timeout_secs: Option<u64> = None;
     let mut out_path: Option<String> = None;
     let mut scale: f32 = 1.0;
-    let mut quality: u8 = 75;
+    let mut quality: u8 = 88;
     let mut button = "left".to_string();
     let mut double = false;
     let mut space_w: Option<u16> = None;
