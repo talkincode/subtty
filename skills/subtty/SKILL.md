@@ -79,7 +79,10 @@ subtty screen key "ctrl+shift+esc" --json
 subtty desktop 10.70.0.10:2222
 ```
 
-- **Windows Service (Session 0) supported automatically**: When `subtty.exe` runs as `LocalSystem` in Session 0, it automatically proxies screen capture and `SendInput` into the active console session (`winsta0\default`).
+- **Cross-platform desktop & service support**:
+  - **Windows**: Native Win32 GDI + `SendInput` with automatic Session 0 → active console session (`winsta0\default`) bridge under Windows Service.
+  - **macOS**: Native CoreGraphics (`CGDisplayCreateImage` / `CGEvent`) + `launchd` LaunchAgent (`subtty service install`). Requires Screen Recording & Accessibility permissions.
+  - **Linux (X11)**: Pure-Rust X11 (`x11rb` + `XTEST`, zero C/libX11 dynamic deps) + `systemd` (`subtty service install`). Requires active X11 `DISPLAY` / `XAUTHORITY`.
 
 ## Windows host setup reference
 

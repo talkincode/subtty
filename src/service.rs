@@ -78,7 +78,153 @@ where
 #[cfg(not(windows))]
 mod non_win {
     use super::*;
+    use std::fs;
+    use std::process::Command;
 
+    fn run_cmd(prog: &str, args: &[&str]) -> Result<String, String> {
+        let out = Command::new(prog)
+            .args(args)
+            .output()
+            .map_err(|e| format!("failed to run `{prog}`: {e}"))?;
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        if !out.status.success() {
+            return Err(format!(
+                "`{prog} {}` failed ({}): {}{}",
+                args.join(" "),
+                out.status,
+                stdout.trim(),
+                if stderr.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", stderr.trim())
+                }
+            ));
+        }
+        Ok(stdout)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn launchd_label(name: &str) -> String {
+        format!("net.talkincode.subtty.{name}")
+    }
+
+    #[cfg(target_os = "macos")]
+    fn launchd_plist_path(name: &str) -> Result<PathBuf, String> {
+        let home = std::env::var("HOME").map_err(|_| "HOME not set".to_string())?;
+        Ok(PathBuf::from(home)
+            .join("Library")
+            .join("LaunchAgents")
+            .join(format!("{}.plist", launchd_label(name))))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn execute(action: ServiceAction) -> Result<(), String> {
+        match action {
+            ServiceAction::Install {
+                name,
+                config_path,
+                agent_cfg,
+            } => {
+                let home = std::env::var("HOME").map_err(|_| "HOME not set".to_string())?;
+                let cfg_path = config_path.unwrap_or_else(|| {
+                    PathBuf::from(&home)
+                        .join(".config")
+                        .join("subtty")
+                        .join(format!("{name}.json"))
+                });
+                save_file_config(&cfg_path, &agent_cfg)?;
+                let exe = std::env::current_exe()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|_| "/opt/homebrew/bin/subtty".to_string());
+                let label = launchd_label(&name);
+                let plist_path = launchd_plist_path(&name)?;
+                if let Some(parent) = plist_path.parent() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| format!("failed to create LaunchAgents dir: {e}"))?;
+                }
+                let log_dir = PathBuf::from(&home).join("Library").join("Logs");
+                let _ = fs::create_dir_all(&log_dir);
+                let log_path = log_dir.join(format!("subtty-{name}.log"));
+                let plist = format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>{label}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{exe}</string>
+    <string>agent</string>
+    <string>--service-run</string>
+    <string>--config</string>
+    <string>{}</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>{}</string>
+  <key>StandardErrorPath</key>
+  <string>{}</string>
+</dict>
+</plist>
+"#,
+                    cfg_path.display(),
+                    log_path.display(),
+                    log_path.display()
+                );
+                fs::write(&plist_path, plist)
+                    .map_err(|e| format!("failed to write {}: {e}", plist_path.display()))?;
+                println!("Installed macOS LaunchAgent '{label}'.");
+                println!("  config : {}", cfg_path.display());
+                println!("  plist  : {}", plist_path.display());
+                println!("  start  : subtty service start --name {name}");
+                Ok(())
+            }
+            ServiceAction::Uninstall { name } => {
+                let plist = launchd_plist_path(&name)?;
+                let _ = Command::new("launchctl")
+                    .args(["unload", "-w", &plist.display().to_string()])
+                    .output();
+                if plist.exists() {
+                    fs::remove_file(&plist)
+                        .map_err(|e| format!("failed to remove {}: {e}", plist.display()))?;
+                }
+                println!("Uninstalled macOS LaunchAgent '{}'.", launchd_label(&name));
+                Ok(())
+            }
+            ServiceAction::Start { name } => {
+                let plist = launchd_plist_path(&name)?;
+                run_cmd("launchctl", &["load", "-w", &plist.display().to_string()])?;
+                println!("Started macOS LaunchAgent '{}'.", launchd_label(&name));
+                Ok(())
+            }
+            ServiceAction::Stop { name } => {
+                let plist = launchd_plist_path(&name)?;
+                run_cmd("launchctl", &["unload", &plist.display().to_string()])?;
+                println!("Stopped macOS LaunchAgent '{}'.", launchd_label(&name));
+                Ok(())
+            }
+            ServiceAction::Status { name } => {
+                let label = launchd_label(&name);
+                match run_cmd("launchctl", &["list", &label]) {
+                    Ok(out) => {
+                        println!("Service '{label}': LOADED\n{out}");
+                        Ok(())
+                    }
+                    Err(_) => {
+                        println!("Service '{label}': STOPPED");
+                        Ok(())
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
     pub fn execute(action: ServiceAction) -> Result<(), String> {
         match action {
             ServiceAction::Install {
@@ -91,29 +237,52 @@ mod non_win {
                 let exe = std::env::current_exe()
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|_| "/usr/local/bin/subtty".to_string());
-                println!("Saved service config to {}", cfg_path.display());
-                println!(
-                    "On Linux, install the following systemd unit as /etc/systemd/system/{name}.service:\n"
+                let unit_path = PathBuf::from(format!("/etc/systemd/system/{name}.service"));
+                let display_env = std::env::var("DISPLAY").unwrap_or_else(|_| ":0".to_string());
+                let unit = format!(
+                    "[Unit]\nDescription=Subtty Remote CLI & Desktop Agent ({name})\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nEnvironment=DISPLAY={display_env}\nExecStart={exe} agent --service-run --config {}\nRestart=always\nRestartSec=3\n\n[Install]\nWantedBy=multi-user.target\n",
+                    cfg_path.display()
                 );
-                println!("[Unit]");
-                println!("Description=Subtty Remote CLI Agent (Subnetra Wire v1)");
-                println!("After=network-online.target");
-                println!("Wants=network-online.target\n");
-                println!("[Service]");
-                println!("Type=simple");
-                println!("ExecStart={exe} agent --service-run --config {}", cfg_path.display());
-                println!("Restart=always");
-                println!("RestartSec=3\n");
-                println!("[Install]");
-                println!("WantedBy=multi-user.target");
+                fs::write(&unit_path, unit)
+                    .map_err(|e| format!("failed to write {} (run as root/sudo): {e}", unit_path.display()))?;
+                run_cmd("systemctl", &["daemon-reload"])?;
+                run_cmd("systemctl", &["enable", &name])?;
+                println!("Installed systemd service '{name}'.");
+                println!("  config : {}", cfg_path.display());
+                println!("  unit   : {}", unit_path.display());
+                println!("  start  : subtty service start --name {name}");
                 Ok(())
             }
-            ServiceAction::Uninstall { name }
-            | ServiceAction::Start { name }
-            | ServiceAction::Stop { name }
-            | ServiceAction::Status { name } => Err(format!(
-                "native Windows Service management for '{name}' is only available on Windows (use systemctl/launchctl on this OS)"
-            )),
+            ServiceAction::Uninstall { name } => {
+                let _ = run_cmd("systemctl", &["disable", "--now", &name]);
+                let unit_path = PathBuf::from(format!("/etc/systemd/system/{name}.service"));
+                if unit_path.exists() {
+                    fs::remove_file(&unit_path)
+                        .map_err(|e| format!("failed to remove {}: {e}", unit_path.display()))?;
+                }
+                let _ = run_cmd("systemctl", &["daemon-reload"]);
+                println!("Uninstalled systemd service '{name}'.");
+                Ok(())
+            }
+            ServiceAction::Start { name } => {
+                run_cmd("systemctl", &["start", &name])?;
+                println!("Started systemd service '{name}'.");
+                Ok(())
+            }
+            ServiceAction::Stop { name } => {
+                run_cmd("systemctl", &["stop", &name])?;
+                println!("Stopped systemd service '{name}'.");
+                Ok(())
+            }
+            ServiceAction::Status { name } => {
+                let out = Command::new("systemctl")
+                    .args(["is-active", &name])
+                    .output()
+                    .map_err(|e| format!("failed to run systemctl: {e}"))?;
+                let state = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                println!("Service '{name}': {}", if state.is_empty() { "unknown" } else { &state });
+                Ok(())
+            }
         }
     }
 }

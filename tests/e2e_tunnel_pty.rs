@@ -609,6 +609,8 @@ fn e2e_wire_v1_file_put_and_get() {
 #[test]
 fn e2e_wire_v1_screen_shot_windows_and_input() {
     use subtty::screen::{FrameMeta, ScreenRequest, ScreenResponse};
+    // Use deterministic stub backend in automated E2E tests (avoids requiring OS Screen Recording permission).
+    std::env::set_var("SUBTTY_SCREEN_STUB", "1");
 
     let psk = parse_psk_hex("9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c")
         .unwrap();

@@ -10,10 +10,21 @@ use windows as backend;
 #[cfg(windows)]
 pub mod session0;
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+use macos as backend;
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+use linux as backend;
+
 mod stub;
-#[cfg(not(windows))]
-use stub as backend;
+
+fn use_stub() -> bool {
+    std::env::var("SUBTTY_SCREEN_STUB").as_deref() == Ok("1")
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -243,19 +254,28 @@ pub fn encode_jpeg(rgb: &[u8], width: u16, height: u16, quality: u8) -> Result<V
     Ok(out)
 }
 
-/// Execute a `ScreenRequest` using the active platform backend.
+/// Execute a `ScreenRequest` using the active platform backend (or `stub` when `SUBTTY_SCREEN_STUB=1`).
 pub fn handle_request(req: ScreenRequest) -> Result<Result<ShotResult, ScreenResponse>, String> {
+    let stub_mode = use_stub();
     match req {
         ScreenRequest::Shot {
             scale,
             quality,
             if_changed_hash,
         } => {
-            let shot = backend::capture_shot(scale, quality, if_changed_hash)?;
+            let shot = if stub_mode {
+                stub::capture_shot(scale, quality, if_changed_hash)?
+            } else {
+                backend::capture_shot(scale, quality, if_changed_hash)?
+            };
             Ok(Ok(shot))
         }
         ScreenRequest::Windows => {
-            let wins = backend::list_windows()?;
+            let wins = if stub_mode {
+                stub::list_windows()?
+            } else {
+                backend::list_windows()?
+            };
             Ok(Err(ScreenResponse {
                 ok: true,
                 error: None,
@@ -272,7 +292,11 @@ pub fn handle_request(req: ScreenRequest) -> Result<Result<ShotResult, ScreenRes
             space_w,
             space_h,
         } => {
-            backend::mouse_click(x, y, &button, double, space_w, space_h)?;
+            if stub_mode {
+                stub::mouse_click(x, y, &button, double, space_w, space_h)?;
+            } else {
+                backend::mouse_click(x, y, &button, double, space_w, space_h)?;
+            }
             Ok(Err(ScreenResponse::ok()))
         }
         ScreenRequest::Move {
@@ -281,7 +305,11 @@ pub fn handle_request(req: ScreenRequest) -> Result<Result<ShotResult, ScreenRes
             space_w,
             space_h,
         } => {
-            backend::mouse_move(x, y, space_w, space_h)?;
+            if stub_mode {
+                stub::mouse_move(x, y, space_w, space_h)?;
+            } else {
+                backend::mouse_move(x, y, space_w, space_h)?;
+            }
             Ok(Err(ScreenResponse::ok()))
         }
         ScreenRequest::Drag {
@@ -293,7 +321,11 @@ pub fn handle_request(req: ScreenRequest) -> Result<Result<ShotResult, ScreenRes
             space_w,
             space_h,
         } => {
-            backend::mouse_drag(x1, y1, x2, y2, &button, space_w, space_h)?;
+            if stub_mode {
+                stub::mouse_drag(x1, y1, x2, y2, &button, space_w, space_h)?;
+            } else {
+                backend::mouse_drag(x1, y1, x2, y2, &button, space_w, space_h)?;
+            }
             Ok(Err(ScreenResponse::ok()))
         }
         ScreenRequest::Scroll {
@@ -303,15 +335,27 @@ pub fn handle_request(req: ScreenRequest) -> Result<Result<ShotResult, ScreenRes
             space_w,
             space_h,
         } => {
-            backend::mouse_scroll(delta, x, y, space_w, space_h)?;
+            if stub_mode {
+                stub::mouse_scroll(delta, x, y, space_w, space_h)?;
+            } else {
+                backend::mouse_scroll(delta, x, y, space_w, space_h)?;
+            }
             Ok(Err(ScreenResponse::ok()))
         }
         ScreenRequest::Type { text } => {
-            backend::key_type(&text)?;
+            if stub_mode {
+                stub::key_type(&text)?;
+            } else {
+                backend::key_type(&text)?;
+            }
             Ok(Err(ScreenResponse::ok()))
         }
         ScreenRequest::Key { combo } => {
-            backend::key_combo(&combo)?;
+            if stub_mode {
+                stub::key_combo(&combo)?;
+            } else {
+                backend::key_combo(&combo)?;
+            }
             Ok(Err(ScreenResponse::ok()))
         }
     }
