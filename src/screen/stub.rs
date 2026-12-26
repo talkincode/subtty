@@ -1,12 +1,11 @@
-//! Synthetic screen backend for non-Windows hosts (enables full E2E protocol testing on macOS/Linux).
+//! Synthetic screen & clipboard backend for headless/automated E2E protocol testing (`SUBTTY_SCREEN_STUB=1`).
 
-use super::{encode_jpeg, fast_frame_hash, scale_rgb, FrameMeta, ShotResult, WindowInfo};
+use super::{RawCapture, WindowInfo};
+use std::sync::{Mutex, OnceLock};
 
-pub fn capture_shot(
-    scale: f32,
-    quality: u8,
-    if_changed_hash: Option<u64>,
-) -> Result<ShotResult, String> {
+static STUB_CLIPBOARD: OnceLock<Mutex<String>> = OnceLock::new();
+
+pub(crate) fn capture_raw() -> Result<RawCapture, String> {
     let real_w: u16 = 320;
     let real_h: u16 = 180;
     let mut rgb = Vec::with_capacity(real_w as usize * real_h as usize * 3);
@@ -17,25 +16,28 @@ pub fn capture_shot(
             rgb.push(96);
         }
     }
-    let hash = fast_frame_hash(&rgb);
-    if if_changed_hash == Some(hash) {
-        return Ok(ShotResult::Unchanged { hash });
-    }
-    let (scaled, out_w, out_h) = scale_rgb(&rgb, real_w, real_h, scale);
-    let jpeg = encode_jpeg(&scaled, out_w, out_h, quality)?;
-    Ok(ShotResult::Frame {
-        width: out_w,
-        height: out_h,
-        real_width: real_w,
-        real_height: real_h,
-        meta: FrameMeta {
-            hash,
-            active_window: "subtty-stub-desktop".to_string(),
-            origin_x: 0,
-            origin_y: 0,
-        },
-        jpeg,
+    Ok(RawCapture {
+        rgb,
+        width: real_w,
+        height: real_h,
+        origin_x: 0,
+        origin_y: 0,
+        coord_scale_x: 1.0,
+        coord_scale_y: 1.0,
+        active_window: Some("subtty-stub-desktop".to_string()),
     })
+}
+
+pub fn clip_get() -> String {
+    let m = STUB_CLIPBOARD.get_or_init(|| Mutex::new(String::new()));
+    m.lock().map(|g| g.clone()).unwrap_or_default()
+}
+
+pub fn clip_set(text: &str) {
+    let m = STUB_CLIPBOARD.get_or_init(|| Mutex::new(String::new()));
+    if let Ok(mut g) = m.lock() {
+        *g = text.to_string();
+    }
 }
 
 pub fn list_windows() -> Result<Vec<WindowInfo>, String> {

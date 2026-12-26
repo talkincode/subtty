@@ -354,14 +354,14 @@ fn hex_prefix(hash: &[u8; 32]) -> String {
 }
 
 /// Upload a local file to `remote_path` with streaming 32KB chunks and BLAKE2b-256 verification.
-pub fn run_file_put(
+fn upload_file_verified(
     target: &str,
     auth_key: Key,
     local_path: &str,
     remote_path: &str,
     timeout_secs: Option<u64>,
     debug: bool,
-) -> Result<(), String> {
+) -> Result<(u64, [u8; 32]), String> {
     let mut file =
         File::open(local_path).map_err(|e| format!("failed to open '{local_path}': {e}"))?;
     let size = file
@@ -404,16 +404,28 @@ pub fn run_file_put(
         .map_err(|e| format!("failed to send FILE_DONE: {e}"))?;
 
     match read_frame(&mut stream).map_err(|e| format!("failed to read upload verdict: {e}"))? {
-        Frame::FileOk => {
-            println!(
-                "uploaded {local_path} -> {remote_path} ({sent} bytes, blake2b={})",
-                hex_prefix(&hash)
-            );
-            Ok(())
-        }
+        Frame::FileOk => Ok((sent, hash)),
         Frame::FileErr(msg) => Err(format!("remote upload error: {msg}")),
         other => Err(format!("unexpected upload verdict: {other:?}")),
     }
+}
+
+/// Upload a local file to `remote_path` with streaming 32KB chunks and BLAKE2b-256 verification.
+pub fn run_file_put(
+    target: &str,
+    auth_key: Key,
+    local_path: &str,
+    remote_path: &str,
+    timeout_secs: Option<u64>,
+    debug: bool,
+) -> Result<(), String> {
+    let (sent, hash) =
+        upload_file_verified(target, auth_key, local_path, remote_path, timeout_secs, debug)?;
+    println!(
+        "uploaded {local_path} -> {remote_path} ({sent} bytes, blake2b={})",
+        hex_prefix(&hash)
+    );
+    Ok(())
 }
 
 /// Download `remote_path` to `local_path` with streaming 32KB chunks, BLAKE2b-256 verification, and atomic rename.
@@ -633,11 +645,362 @@ pub fn run_screen_single(
                         w.hwnd, w.title, w.x, w.y, w.width, w.height
                     );
                 }
+            } else if let Some(elements) = resp.ui_elements {
+                for el in elements {
+                    let state = if el.enabled { "enabled" } else { "disabled" };
+                    let id_part = if el.automation_id.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" id={}", el.automation_id)
+                    };
+                    println!(
+                        "[{}] {:?}{} @ ({},{}) [{},{} {}x{}] ({state})",
+                        el.control_type, el.name, id_part, el.cx, el.cy, el.x, el.y, el.width, el.height
+                    );
+                }
+            } else if let Some(clip_text) = resp.clipboard {
+                let mut stdout = io::stdout();
+                let _ = stdout.write_all(clip_text.as_bytes());
+                let _ = stdout.flush();
             } else {
                 println!("ok");
             }
             Ok(())
         }
         other => Err(format!("unexpected screen response frame: {other:?}")),
+    }
+}
+
+/// Execute a single remote command via non-PTY pipes (`SessionMode::ExecJson`), print clean
+/// `ExecJsonOutput` JSON to stdout, and return the remote exit code.
+pub fn run_exec_json(
+    target: &str,
+    auth_key: Key,
+    command: String,
+    timeout_secs: Option<u64>,
+    debug: bool,
+) -> Result<i32, String> {
+    let mut stream = connect_and_auth(
+        target,
+        auth_key,
+        SessionMode::ExecJson,
+        command,
+        timeout_secs,
+        debug,
+    )?;
+
+    match read_frame(&mut stream) {
+        Ok(Frame::ScreenResp(json)) => {
+            let parsed: crate::exec_pipe::ExecJsonOutput = serde_json::from_str(&json)
+                .map_err(|e| format!("invalid exec_json response: {e}"))?;
+            println!("{json}");
+            Ok(parsed.exit_code)
+        }
+        Ok(other) => Err(format!("unexpected exec_json response frame: {other:?}")),
+        Err(e) => {
+            if e.kind() == io::ErrorKind::TimedOut || e.kind() == io::ErrorKind::WouldBlock {
+                Err(format!(
+                    "command timed out after {}s",
+                    timeout_secs.unwrap_or(0)
+                ))
+            } else {
+                Err(format!("failed to read exec_json response: {e}"))
+            }
+        }
+    }
+}
+
+/// Recursively upload a local directory to `remote_dir` (`SessionMode::DirPut`).
+pub fn run_dir_put(
+    target: &str,
+    auth_key: Key,
+    local_dir: &str,
+    remote_dir: &str,
+    timeout_secs: Option<u64>,
+    debug: bool,
+) -> Result<(), String> {
+    let root = Path::new(local_dir);
+    if !root.is_dir() {
+        return Err(format!("local path '{local_dir}' is not a directory"));
+    }
+    let mut stream = connect_and_auth(
+        target,
+        auth_key,
+        SessionMode::DirPut,
+        remote_dir.to_string(),
+        timeout_secs,
+        debug,
+    )?;
+    let (files, bytes, hash) = crate::archive::send_dir_frames(&mut stream, root)?;
+    println!(
+        "uploaded dir {local_dir} -> {remote_dir} ({files} files, {bytes} bytes, blake2b={})",
+        hex_prefix(&hash)
+    );
+    Ok(())
+}
+
+/// Recursively download `remote_dir` to `local_dir` (`SessionMode::DirGet`).
+pub fn run_dir_get(
+    target: &str,
+    auth_key: Key,
+    remote_dir: &str,
+    local_dir: &str,
+    timeout_secs: Option<u64>,
+    debug: bool,
+) -> Result<(), String> {
+    let mut stream = connect_and_auth(
+        target,
+        auth_key,
+        SessionMode::DirGet,
+        remote_dir.to_string(),
+        timeout_secs,
+        debug,
+    )?;
+    let (files, bytes, hash) = crate::archive::recv_dir_frames(&mut stream, Path::new(local_dir))?;
+    println!(
+        "downloaded dir {remote_dir} -> {local_dir} ({files} files, {bytes} bytes, blake2b={})",
+        hex_prefix(&hash)
+    );
+    Ok(())
+}
+
+/// Open an authenticated `SessionMode::TcpForward` stream targeting `remote_target`.
+/// Returns immediately after `Frame::AuthOk` as expected by `tunnel::run_local_forward` / `run_socks5_proxy`.
+pub fn connect_tcp_forward(
+    target: &str,
+    auth_key: Key,
+    remote_target: &str,
+    timeout_secs: Option<u64>,
+    debug: bool,
+) -> Result<TcpStream, String> {
+    connect_and_auth(
+        target,
+        auth_key,
+        SessionMode::TcpForward,
+        remote_target.to_string(),
+        timeout_secs.or(Some(15)),
+        debug,
+    )
+}
+
+/// Run SSH-style local TCP port forwarding (`subtty forward -L ...`).
+pub fn run_forward(
+    target: &str,
+    auth_key: Key,
+    listen_addr: &str,
+    remote_target: &str,
+    timeout_secs: Option<u64>,
+    debug: bool,
+) -> Result<(), String> {
+    let target_owned = target.to_string();
+    crate::tunnel::run_local_forward(
+        listen_addr,
+        remote_target,
+        move |dest| connect_tcp_forward(&target_owned, auth_key, dest, timeout_secs, debug),
+        debug,
+    )
+}
+
+/// Run a local RFC 1928 SOCKS5 proxy (`subtty socks`).
+pub fn run_socks5(
+    target: &str,
+    auth_key: Key,
+    listen_addr: &str,
+    timeout_secs: Option<u64>,
+    debug: bool,
+) -> Result<(), String> {
+    let target_owned = target.to_string();
+    crate::tunnel::run_socks5_proxy(
+        listen_addr,
+        move |dest| connect_tcp_forward(&target_owned, auth_key, dest, timeout_secs, debug),
+        debug,
+    )
+}
+
+/// Fetch live `NodeInfo` telemetry from a remote `subtty` agent.
+pub fn fetch_node_info(
+    target: &str,
+    auth_key: Key,
+    timeout_secs: Option<u64>,
+    debug: bool,
+) -> Result<(crate::audit::NodeInfo, String), String> {
+    let mut stream = connect_and_auth(
+        target,
+        auth_key,
+        SessionMode::NodeInfo,
+        String::new(),
+        timeout_secs.or(Some(15)),
+        debug,
+    )?;
+
+    match read_frame(&mut stream).map_err(|e| format!("failed to read node info response: {e}"))? {
+        Frame::ScreenResp(json) => {
+            let info: crate::audit::NodeInfo = serde_json::from_str(&json)
+                .map_err(|e| format!("invalid node info JSON: {e}"))?;
+            Ok((info, json))
+        }
+        other => Err(format!("unexpected node info response frame: {other:?}")),
+    }
+}
+
+/// Query and display remote agent telemetry (`subtty info`).
+pub fn run_node_info(
+    target: &str,
+    auth_key: Key,
+    as_json: bool,
+    timeout_secs: Option<u64>,
+    debug: bool,
+) -> Result<(), String> {
+    let (info, raw_json) = fetch_node_info(target, auth_key, timeout_secs, debug)?;
+    if as_json {
+        println!("{raw_json}");
+    } else {
+        println!("version         : {}", info.version);
+        println!("platform        : {}/{}", info.os, info.arch);
+        println!("hostname        : {}", info.hostname);
+        println!("username        : {}", info.username);
+        println!("pid / session   : {} / {}", info.pid, info.session_id);
+        println!("uptime          : {}s", info.uptime_secs);
+        println!("overlay         : {}:{}", info.overlay_ip, info.listen_port);
+        println!(
+            "wire v1         : tx={} rx={} drop={} keepalive={}",
+            info.udp_tx, info.udp_rx, info.udp_drop, info.keepalive_tx
+        );
+        println!(
+            "tcp sessions    : accepted={} active={}",
+            info.tcp_accepted, info.active_sessions
+        );
+    }
+    Ok(())
+}
+
+fn probe_windows_temp_dir(
+    target: &str,
+    auth_key: Key,
+    timeout_secs: Option<u64>,
+    debug: bool,
+) -> Option<String> {
+    let mut stream = connect_and_auth(
+        target,
+        auth_key,
+        SessionMode::ExecJson,
+        "[System.IO.Path]::GetTempPath()".to_string(),
+        timeout_secs.or(Some(15)),
+        debug,
+    )
+    .ok()?;
+    let Frame::ScreenResp(json) = read_frame(&mut stream).ok()? else {
+        return None;
+    };
+    let out: crate::exec_pipe::ExecJsonOutput = serde_json::from_str(&json).ok()?;
+    if !out.ok {
+        return None;
+    }
+    let dir = out.stdout.trim().trim_end_matches(['\\', '/']).to_string();
+    if dir.len() >= 3
+        && dir.as_bytes()[1] == b':'
+        && !dir
+            .chars()
+            .any(|c| matches!(c, '"' | '%' | '!' | '&' | '|' | '<' | '>' | '\r' | '\n'))
+    {
+        Some(dir)
+    } else {
+        None
+    }
+}
+
+/// Upload a replacement binary to the remote host (with BLAKE2b-256 verification) and trigger
+/// detached self-upgrade + service restart (`subtty upgrade`).
+pub fn run_upgrade(
+    target: &str,
+    auth_key: Key,
+    local_binary: &str,
+    service_name: &str,
+    as_json: bool,
+    timeout_secs: Option<u64>,
+    debug: bool,
+) -> Result<(), String> {
+    let meta = fs::metadata(local_binary)
+        .map_err(|e| format!("failed to access local binary '{local_binary}': {e}"))?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err(format!(
+            "local binary '{local_binary}' must be a non-empty regular file"
+        ));
+    }
+
+    let op_timeout = timeout_secs.or(Some(60));
+    let (info, _) = fetch_node_info(target, auth_key, timeout_secs.or(Some(15)), debug)?;
+
+    let pid = std::process::id();
+    let staged_path = if info.os == "windows" {
+        let base = probe_windows_temp_dir(target, auth_key, timeout_secs.or(Some(15)), debug)
+            .unwrap_or_else(|| r"C:\ProgramData\subtty".to_string());
+        format!(r"{base}\subtty.upgrade.{pid}.exe")
+    } else {
+        format!("/tmp/subtty.upgrade.{pid}")
+    };
+
+    let (bytes, hash) =
+        upload_file_verified(target, auth_key, local_binary, &staged_path, op_timeout, debug)?;
+
+    let payload = serde_json::json!({
+        "staged_path": staged_path,
+        "service_name": service_name,
+    })
+    .to_string();
+
+    let mut stream = connect_and_auth(
+        target,
+        auth_key,
+        SessionMode::SelfUpgrade,
+        payload,
+        op_timeout,
+        debug,
+    )?;
+
+    match read_frame(&mut stream).map_err(|e| format!("failed to read upgrade verdict: {e}"))? {
+        Frame::ScreenResp(resp_json) => {
+            let val: serde_json::Value = serde_json::from_str(&resp_json)
+                .map_err(|e| format!("invalid upgrade response JSON: {e}"))?;
+            let ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+            if !ok {
+                let err = val
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("remote self-upgrade failed")
+                    .to_string();
+                if as_json {
+                    println!("{resp_json}");
+                }
+                return Err(err);
+            }
+            let message = val
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("self-upgrade scheduled")
+                .to_string();
+            if as_json {
+                let summary = serde_json::json!({
+                    "ok": true,
+                    "previous_version": info.version,
+                    "os": info.os,
+                    "arch": info.arch,
+                    "staged_path": staged_path,
+                    "bytes": bytes,
+                    "blake2b": hex_prefix(&hash),
+                    "service_name": service_name,
+                    "message": message,
+                });
+                println!("{}", serde_json::to_string(&summary).unwrap());
+            } else {
+                println!(
+                    "uploaded {local_binary} -> {staged_path} ({bytes} bytes, blake2b={})",
+                    hex_prefix(&hash)
+                );
+                println!("upgrade triggered (from v{}): {message}", info.version);
+            }
+            Ok(())
+        }
+        other => Err(format!("unexpected upgrade response frame: {other:?}")),
     }
 }

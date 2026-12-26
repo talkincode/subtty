@@ -3,7 +3,7 @@
 //! Zero C/libX11 dynamic dependencies (`x11rb` speaks the X11 wire protocol directly),
 //! keeping `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` 100% static binaries.
 
-use super::{encode_jpeg, fast_frame_hash, scale_rgb, FrameMeta, ShotResult, WindowInfo};
+use super::{RawCapture, WindowInfo};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, ImageFormat, Window};
 use x11rb::protocol::xtest::ConnectionExt as XtestExt;
@@ -29,11 +29,17 @@ fn mask_shift(mask: u32) -> u32 {
     }
 }
 
-pub fn capture_shot(
-    scale: f32,
-    quality: u8,
-    if_changed_hash: Option<u64>,
-) -> Result<ShotResult, String> {
+pub fn active_window() -> String {
+    connect_x11()
+        .ok()
+        .and_then(|(conn, screen_num)| {
+            let root = conn.setup().roots[screen_num].root;
+            active_window_title(&conn, root)
+        })
+        .unwrap_or_default()
+}
+
+pub(crate) fn capture_raw() -> Result<RawCapture, String> {
     let (conn, screen_num) = connect_x11()?;
     let screen = &conn.setup().roots[screen_num];
     let root = screen.root;
@@ -59,34 +65,24 @@ pub fn capture_shot(
         .map_err(|e| format!("X11 GetImage reply failed: {e}"))?;
 
     let mut rgb = Vec::with_capacity(w as usize * h as usize * 3);
-    for px in reply.data.chunks_exact(4) {
+    for px in reply.data.as_chunks::<4>().0 {
         let v = u32::from_ne_bytes([px[0], px[1], px[2], px[3]]);
         rgb.push(((v & r_mask) >> r_shift) as u8);
         rgb.push(((v & g_mask) >> g_shift) as u8);
         rgb.push(((v & b_mask) >> b_shift) as u8);
     }
 
-    let hash = fast_frame_hash(&rgb);
-    if if_changed_hash == Some(hash) {
-        return Ok(ShotResult::Unchanged { hash });
-    }
+    let active = active_window_title(&conn, root).unwrap_or_default();
 
-    let (scaled, out_w, out_h) = scale_rgb(&rgb, w, h, scale);
-    let jpeg = encode_jpeg(&scaled, out_w, out_h, quality)?;
-    let active_window = active_window_title(&conn, root).unwrap_or_default();
-
-    Ok(ShotResult::Frame {
-        width: out_w,
-        height: out_h,
-        real_width: w,
-        real_height: h,
-        meta: FrameMeta {
-            hash,
-            active_window,
-            origin_x: 0,
-            origin_y: 0,
-        },
-        jpeg,
+    Ok(RawCapture {
+        rgb,
+        width: w,
+        height: h,
+        origin_x: 0,
+        origin_y: 0,
+        coord_scale_x: 1.0,
+        coord_scale_y: 1.0,
+        active_window: Some(active),
     })
 }
 

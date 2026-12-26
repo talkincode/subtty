@@ -3,7 +3,7 @@
 //! Zero external DLLs or GPU driver dependencies: works across Windows 10/11/Server,
 //! Home & Pro editions, VMs, and multi-monitor virtual desktops.
 
-use super::{encode_jpeg, fast_frame_hash, scale_rgb, FrameMeta, ShotResult, WindowInfo};
+use super::{RawCapture, WindowInfo};
 use std::ptr::null_mut;
 use std::sync::Once;
 use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
@@ -67,11 +67,11 @@ fn window_title(hwnd: HWND) -> String {
     }
 }
 
-pub fn capture_shot(
-    scale: f32,
-    quality: u8,
-    if_changed_hash: Option<u64>,
-) -> Result<ShotResult, String> {
+pub fn active_window() -> String {
+    unsafe { window_title(GetForegroundWindow()) }
+}
+
+pub(crate) fn capture_raw() -> Result<RawCapture, String> {
     let (vx, vy, vw, vh) = virtual_screen_bounds();
     if vw <= 0 || vh <= 0 || vw > u16::MAX as i32 || vh > u16::MAX as i32 {
         return Err(format!("invalid virtual screen bounds {vw}x{vh}"));
@@ -143,35 +143,21 @@ pub fn capture_shot(
     // Convert BGRA -> RGB24
     let pixel_count = (vw as usize) * (vh as usize);
     let mut rgb = Vec::with_capacity(pixel_count * 3);
-    for px in bgra.chunks_exact(4) {
+    for px in bgra.as_chunks::<4>().0 {
         rgb.push(px[2]); // R
         rgb.push(px[1]); // G
         rgb.push(px[0]); // B
     }
 
-    let hash = fast_frame_hash(&rgb);
-    if if_changed_hash == Some(hash) {
-        return Ok(ShotResult::Unchanged { hash });
-    }
-
-    let real_w = vw as u16;
-    let real_h = vh as u16;
-    let (scaled, out_w, out_h) = scale_rgb(&rgb, real_w, real_h, scale);
-    let jpeg = encode_jpeg(&scaled, out_w, out_h, quality)?;
-    let active_window = unsafe { window_title(GetForegroundWindow()) };
-
-    Ok(ShotResult::Frame {
-        width: out_w,
-        height: out_h,
-        real_width: real_w,
-        real_height: real_h,
-        meta: FrameMeta {
-            hash,
-            active_window,
-            origin_x: vx,
-            origin_y: vy,
-        },
-        jpeg,
+    Ok(RawCapture {
+        rgb,
+        width: vw as u16,
+        height: vh as u16,
+        origin_x: vx,
+        origin_y: vy,
+        coord_scale_x: 1.0,
+        coord_scale_y: 1.0,
+        active_window: Some(active_window()),
     })
 }
 

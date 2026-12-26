@@ -46,6 +46,8 @@ impl PtyProcess {
             ws_ypixel: 0,
         };
 
+        // Note: libc::openpty takes `*mut winsize` on macOS and `*const winsize` on Linux.
+        #[allow(clippy::unnecessary_mut_passed)]
         let rc = unsafe {
             libc::openpty(
                 &mut master,

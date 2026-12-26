@@ -10,7 +10,7 @@ use crate::wire::{
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const DEFAULT_LISTEN_PORT: u16 = 2222;
 pub const DEFAULT_MTU: usize = 1380;
@@ -34,6 +34,7 @@ pub struct AgentConfig {
     pub obfuscate: bool,
     pub keepalive_secs: u64,
     pub shell: String,
+    pub audit_log: Option<PathBuf>,
     pub debug: bool,
     pub service_run: bool,
     pub config_source: String,
@@ -66,6 +67,8 @@ pub struct FileConfig {
     pub keepalive_secs: Option<u64>,
     #[serde(default)]
     pub shell: Option<String>,
+    #[serde(default)]
+    pub audit_log: Option<String>,
     #[serde(default)]
     pub debug: Option<bool>,
     /// Compatibility with Subnetra spoke `config.json` `peers: [{ id, endpoint, psk }]`
@@ -109,6 +112,7 @@ pub fn save_file_config(path: &Path, cfg: &AgentConfig) -> Result<(), String> {
         obfuscate: Some(cfg.obfuscate),
         keepalive_secs: Some(cfg.keepalive_secs),
         shell: Some(cfg.shell.clone()),
+        audit_log: cfg.audit_log.as_ref().map(|p| p.display().to_string()),
         debug: Some(cfg.debug),
         peers: Vec::new(),
     };
@@ -165,6 +169,7 @@ pub struct AgentArgs {
     pub obfuscate: Option<bool>,
     pub keepalive_secs: Option<u64>,
     pub shell: Option<String>,
+    pub audit_log: Option<String>,
     pub debug: bool,
     pub service_run: bool,
 }
@@ -265,6 +270,11 @@ impl AgentConfig {
             .shell
             .or(fc.shell)
             .unwrap_or_else(|| default_shell().to_string());
+        let audit_log = args
+            .audit_log
+            .or(fc.audit_log)
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from);
         let debug = args.debug || fc.debug.unwrap_or(false);
 
         Ok(Self {
@@ -283,6 +293,7 @@ impl AgentConfig {
             obfuscate,
             keepalive_secs,
             shell,
+            audit_log,
             debug,
             service_run: args.service_run,
             config_source: source,
@@ -307,6 +318,9 @@ impl AgentConfig {
         eprintln!("  psk fp        : {} (hidden)", fp);
         eprintln!("  tty listener  : {}:{} (userspace TCP, zero-driver)", self.overlay_ip, self.listen_port);
         eprintln!("  auth / shell  : {} / {}", self.auth_mode, self.shell);
+        if let Some(ref p) = self.audit_log {
+            eprintln!("  audit log     : {}", p.display());
+        }
         eprintln!("=======================================================");
     }
 }

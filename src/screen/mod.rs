@@ -3,6 +3,9 @@
 use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 use serde::{Deserialize, Serialize};
 
+pub mod focus_crop;
+pub mod uia;
+
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
@@ -37,6 +40,12 @@ pub enum ScreenRequest {
         /// Optional previous frame hash; if unchanged, server returns `unchanged: true` with 0 JPEG bytes.
         #[serde(default)]
         if_changed_hash: Option<u64>,
+        /// Optional window handle (HWND / CGWindowID / X11 Window) to crop to.
+        #[serde(default)]
+        window: Option<u64>,
+        /// Optional explicit crop rectangle `[x, y, w, h]` in buffer pixels.
+        #[serde(default)]
+        crop: Option<[i32; 4]>,
     },
     Windows,
     Click {
@@ -89,6 +98,21 @@ pub enum ScreenRequest {
     Key {
         combo: String,
     },
+    Focus {
+        hwnd: u64,
+    },
+    UiTree {
+        #[serde(default)]
+        hwnd: Option<u64>,
+        #[serde(default = "default_ui_depth")]
+        max_depth: u32,
+        #[serde(default = "default_ui_nodes")]
+        max_nodes: usize,
+    },
+    ClipGet,
+    ClipSet {
+        text: String,
+    },
 }
 
 fn default_scale() -> f32 {
@@ -99,6 +123,12 @@ fn default_quality() -> u8 {
 }
 fn default_button() -> String {
     "left".to_string()
+}
+fn default_ui_depth() -> u32 {
+    5
+}
+fn default_ui_nodes() -> usize {
+    100
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -131,6 +161,10 @@ pub struct ScreenResponse {
     pub hash: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub windows: Option<Vec<WindowInfo>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_elements: Option<Vec<uia::UiElement>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clipboard: Option<String>,
 }
 
 impl ScreenResponse {
@@ -141,6 +175,20 @@ impl ScreenResponse {
             unchanged: None,
             hash: None,
             windows: None,
+            ui_elements: None,
+            clipboard: None,
+        }
+    }
+
+    pub fn unchanged(hash: u64) -> Self {
+        Self {
+            ok: true,
+            error: None,
+            unchanged: Some(true),
+            hash: Some(hash),
+            windows: None,
+            ui_elements: None,
+            clipboard: None,
         }
     }
 
@@ -151,8 +199,21 @@ impl ScreenResponse {
             unchanged: None,
             hash: None,
             windows: None,
+            ui_elements: None,
+            clipboard: None,
         }
     }
+}
+
+pub(crate) struct RawCapture {
+    pub rgb: Vec<u8>,
+    pub width: u16,
+    pub height: u16,
+    pub origin_x: i32,
+    pub origin_y: i32,
+    pub coord_scale_x: f64,
+    pub coord_scale_y: f64,
+    pub active_window: Option<String>,
 }
 
 pub enum ShotResult {
@@ -254,6 +315,95 @@ pub fn encode_jpeg(rgb: &[u8], width: u16, height: u16, quality: u8) -> Result<V
     Ok(out)
 }
 
+fn finalize_shot(
+    raw: RawCapture,
+    scale: f32,
+    quality: u8,
+    if_changed_hash: Option<u64>,
+    window: Option<u64>,
+    crop: Option<[i32; 4]>,
+    stub_mode: bool,
+) -> Result<ShotResult, String> {
+    let mut rgb = raw.rgb;
+    let mut cur_w = raw.width;
+    let mut cur_h = raw.height;
+    let mut meta_origin_x = raw.origin_x;
+    let mut meta_origin_y = raw.origin_y;
+    let scale_x = if raw.coord_scale_x > 0.0 {
+        raw.coord_scale_x
+    } else {
+        1.0
+    };
+    let scale_y = if raw.coord_scale_y > 0.0 {
+        raw.coord_scale_y
+    } else {
+        1.0
+    };
+
+    if let Some(hwnd) = window {
+        let (wx, wy, ww, wh) = focus_crop::get_window_bounds(hwnd)?;
+        let bx = ((wx - raw.origin_x) as f64 * scale_x).round() as i32;
+        let by = ((wy - raw.origin_y) as f64 * scale_y).round() as i32;
+        let bw = ((ww as f64 * scale_x).round() as i64).clamp(1, u16::MAX as i64) as u16;
+        let bh = ((wh as f64 * scale_y).round() as i64).clamp(1, u16::MAX as i64) as u16;
+        let (cropped, cw, ch) = focus_crop::crop_rgb(&rgb, cur_w, cur_h, bx, by, bw, bh)?;
+        let clamped_bx = bx.clamp(0, cur_w as i32);
+        let clamped_by = by.clamp(0, cur_h as i32);
+        meta_origin_x = raw.origin_x + (clamped_bx as f64 / scale_x).round() as i32;
+        meta_origin_y = raw.origin_y + (clamped_by as f64 / scale_y).round() as i32;
+        rgb = cropped;
+        cur_w = cw;
+        cur_h = ch;
+    }
+
+    if let Some([cx, cy, cw_i, ch_i]) = crop {
+        if cw_i <= 0 || ch_i <= 0 {
+            return Err(format!("crop width/height must be > 0 (got {cw_i}x{ch_i})"));
+        }
+        let cw_u16 =
+            u16::try_from(cw_i).map_err(|_| format!("crop width {cw_i} exceeds u16::MAX"))?;
+        let ch_u16 =
+            u16::try_from(ch_i).map_err(|_| format!("crop height {ch_i} exceeds u16::MAX"))?;
+        let (cropped, nw, nh) = focus_crop::crop_rgb(&rgb, cur_w, cur_h, cx, cy, cw_u16, ch_u16)?;
+        let clamped_cx = cx.clamp(0, cur_w as i32);
+        let clamped_cy = cy.clamp(0, cur_h as i32);
+        meta_origin_x += (clamped_cx as f64 / scale_x).round() as i32;
+        meta_origin_y += (clamped_cy as f64 / scale_y).round() as i32;
+        rgb = cropped;
+        cur_w = nw;
+        cur_h = nh;
+    }
+
+    let hash = fast_frame_hash(&rgb);
+    if if_changed_hash == Some(hash) {
+        return Ok(ShotResult::Unchanged { hash });
+    }
+
+    let (scaled, out_w, out_h) = scale_rgb(&rgb, cur_w, cur_h, scale);
+    let jpeg = encode_jpeg(&scaled, out_w, out_h, quality)?;
+    let active_window = raw.active_window.unwrap_or_else(|| {
+        if stub_mode {
+            "subtty-stub-desktop".to_string()
+        } else {
+            backend::active_window()
+        }
+    });
+
+    Ok(ShotResult::Frame {
+        width: out_w,
+        height: out_h,
+        real_width: cur_w,
+        real_height: cur_h,
+        meta: FrameMeta {
+            hash,
+            active_window,
+            origin_x: meta_origin_x,
+            origin_y: meta_origin_y,
+        },
+        jpeg,
+    })
+}
+
 /// Execute a `ScreenRequest` using the active platform backend (or `stub` when `SUBTTY_SCREEN_STUB=1`).
 pub fn handle_request(req: ScreenRequest) -> Result<Result<ShotResult, ScreenResponse>, String> {
     let stub_mode = use_stub();
@@ -262,12 +412,15 @@ pub fn handle_request(req: ScreenRequest) -> Result<Result<ShotResult, ScreenRes
             scale,
             quality,
             if_changed_hash,
+            window,
+            crop,
         } => {
-            let shot = if stub_mode {
-                stub::capture_shot(scale, quality, if_changed_hash)?
+            let raw = if stub_mode {
+                stub::capture_raw()?
             } else {
-                backend::capture_shot(scale, quality, if_changed_hash)?
+                backend::capture_raw()?
             };
+            let shot = finalize_shot(raw, scale, quality, if_changed_hash, window, crop, stub_mode)?;
             Ok(Ok(shot))
         }
         ScreenRequest::Windows => {
@@ -276,13 +429,9 @@ pub fn handle_request(req: ScreenRequest) -> Result<Result<ShotResult, ScreenRes
             } else {
                 backend::list_windows()?
             };
-            Ok(Err(ScreenResponse {
-                ok: true,
-                error: None,
-                unchanged: None,
-                hash: None,
-                windows: Some(wins),
-            }))
+            let mut resp = ScreenResponse::ok();
+            resp.windows = Some(wins);
+            Ok(Err(resp))
         }
         ScreenRequest::Click {
             x,
@@ -355,6 +504,38 @@ pub fn handle_request(req: ScreenRequest) -> Result<Result<ShotResult, ScreenRes
                 stub::key_combo(&combo)?;
             } else {
                 backend::key_combo(&combo)?;
+            }
+            Ok(Err(ScreenResponse::ok()))
+        }
+        ScreenRequest::Focus { hwnd } => {
+            focus_crop::focus_window(hwnd)?;
+            Ok(Err(ScreenResponse::ok()))
+        }
+        ScreenRequest::UiTree {
+            hwnd,
+            max_depth,
+            max_nodes,
+        } => {
+            let elements = uia::inspect_ui_tree(hwnd, max_depth, max_nodes)?;
+            let mut resp = ScreenResponse::ok();
+            resp.ui_elements = Some(elements);
+            Ok(Err(resp))
+        }
+        ScreenRequest::ClipGet => {
+            let text = if stub_mode {
+                stub::clip_get()
+            } else {
+                crate::clip::clip_get()?
+            };
+            let mut resp = ScreenResponse::ok();
+            resp.clipboard = Some(text);
+            Ok(Err(resp))
+        }
+        ScreenRequest::ClipSet { text } => {
+            if stub_mode {
+                stub::clip_set(&text);
+            } else {
+                crate::clip::clip_set(&text)?;
             }
             Ok(Err(ScreenResponse::ok()))
         }

@@ -4,7 +4,7 @@
 //! Requires "Screen Recording" (for capture) and "Accessibility" (for input) permissions in
 //! System Settings -> Privacy & Security.
 
-use super::{encode_jpeg, fast_frame_hash, scale_rgb, FrameMeta, ShotResult, WindowInfo};
+use super::{RawCapture, WindowInfo};
 use std::ffi::{c_char, c_void, CStr};
 use std::ptr::null;
 
@@ -221,11 +221,14 @@ fn cf_dict_f64(dict: CFDictionaryRef, key: &str) -> Option<f64> {
     }
 }
 
-pub fn capture_shot(
-    scale: f32,
-    quality: u8,
-    if_changed_hash: Option<u64>,
-) -> Result<ShotResult, String> {
+pub fn active_window() -> String {
+    list_windows()
+        .ok()
+        .and_then(|ws| ws.into_iter().find(|w| w.active).map(|w| w.title))
+        .unwrap_or_default()
+}
+
+pub(crate) fn capture_raw() -> Result<RawCapture, String> {
     let display = unsafe { CGMainDisplayID() };
     let bounds = unsafe { CGDisplayBounds(display) };
     let img = unsafe { CGDisplayCreateImage(display) };
@@ -256,7 +259,7 @@ pub fn capture_shot(
         let mut rgb = Vec::with_capacity(width * height * 3);
         for y in 0..height {
             let row = &slice[y * bpr..y * bpr + width * 4];
-            for px in row.chunks_exact(4) {
+            for px in row.as_chunks::<4>().0 {
                 // macOS display capture is BGRA8
                 rgb.push(px[2]); // R
                 rgb.push(px[1]); // G
@@ -268,31 +271,26 @@ pub fn capture_shot(
         (width as u16, height as u16, rgb)
     };
 
-    let hash = fast_frame_hash(&rgb);
-    if if_changed_hash == Some(hash) {
-        return Ok(ShotResult::Unchanged { hash });
-    }
+    let coord_scale_x = if bounds.size.width > 0.0 {
+        w as f64 / bounds.size.width
+    } else {
+        1.0
+    };
+    let coord_scale_y = if bounds.size.height > 0.0 {
+        h as f64 / bounds.size.height
+    } else {
+        1.0
+    };
 
-    let (scaled, out_w, out_h) = scale_rgb(&rgb, w, h, scale);
-    let jpeg = encode_jpeg(&scaled, out_w, out_h, quality)?;
-
-    let active_window = list_windows()
-        .ok()
-        .and_then(|ws| ws.into_iter().find(|w| w.active).map(|w| w.title))
-        .unwrap_or_default();
-
-    Ok(ShotResult::Frame {
-        width: out_w,
-        height: out_h,
-        real_width: w,
-        real_height: h,
-        meta: FrameMeta {
-            hash,
-            active_window,
-            origin_x: bounds.origin.x as i32,
-            origin_y: bounds.origin.y as i32,
-        },
-        jpeg,
+    Ok(RawCapture {
+        rgb,
+        width: w,
+        height: h,
+        origin_x: bounds.origin.x as i32,
+        origin_y: bounds.origin.y as i32,
+        coord_scale_x,
+        coord_scale_y,
+        active_window: None,
     })
 }
 

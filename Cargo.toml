@@ -1,6 +1,6 @@
 [package]
 name = "subtty"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "Ultra-lightweight Windows remote CLI & ConPTY agent over Subnetra Wire v1"
 license = "MIT"
@@ -32,8 +32,10 @@ windows-sys = { version = "0.59", features = [
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
+    "Win32_System_DataExchange",
     "Win32_System_IO",
     "Win32_System_JobObjects",
+    "Win32_System_Memory",
     "Win32_System_Pipes",
     "Win32_System_RemoteDesktop",
     "Win32_System_Services",

@@ -38,10 +38,7 @@ fn to_wide_null(s: &str) -> Vec<u16> {
 
 fn last_err(ctx: &str) -> io::Error {
     let code = unsafe { GetLastError() };
-    io::Error::new(
-        io::ErrorKind::Other,
-        format!("{ctx} failed (win32 error {code})"),
-    )
+    io::Error::other(format!("{ctx} failed (win32 error {code})"))
 }
 
 struct HandleGuard(HANDLE);
@@ -145,10 +142,9 @@ impl PtyResizer for WinResizer {
         };
         let hr = unsafe { ResizePseudoConsole(hpc, size) };
         if hr != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
-                format!("ResizePseudoConsole failed (HRESULT 0x{hr:08x})"),
-            ));
+            return Err(io::Error::other(format!(
+                "ResizePseudoConsole failed (HRESULT 0x{hr:08x})"
+            )));
         }
         Ok(())
     }
@@ -191,10 +187,9 @@ impl PtyProcess {
             if hr != 0 {
                 CloseHandle(pty_in_write);
                 CloseHandle(pty_out_read);
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    format!("CreatePseudoConsole failed (HRESULT 0x{hr:08x})"),
-                ));
+                return Err(io::Error::other(format!(
+                    "CreatePseudoConsole failed (HRESULT 0x{hr:08x})"
+                )));
             }
 
             // Prepare STARTUPINFOEXW with PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE

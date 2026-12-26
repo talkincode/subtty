@@ -1,6 +1,12 @@
+pub mod archive;
+pub mod audit;
 pub mod client;
+pub mod clip;
 pub mod config;
 pub mod desktop;
+pub mod exec_pipe;
+pub mod hosts;
+pub mod join;
 pub mod netstack;
 pub mod prompt;
 pub mod protocol;
@@ -8,4 +14,5 @@ pub mod pty;
 pub mod screen;
 pub mod service;
 pub mod session;
+pub mod tunnel;
 pub mod wire;

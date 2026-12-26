@@ -200,6 +200,8 @@ fn handle_http(mut stream: TcpStream, conn: Arc<Mutex<RemoteConn>>) -> std::io::
                 scale,
                 quality,
                 if_changed_hash: hash,
+                window: None,
+                crop: None,
             };
             let reply = {
                 let mut guard = conn.lock().unwrap();

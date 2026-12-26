@@ -1,17 +1,19 @@
 # subtty
 
-**Ultra-lightweight Windows remote CLI & ConPTY agent over Subnetra Wire v1.**
+**Ultra-lightweight Windows, macOS & Linux remote CLI, desktop, file sync, and tunnel agent over Subnetra Wire v1.**
 
-`subtty` connects any Windows host behind NAT into an existing [Subnetra](https://github.com/jamiesun/subnetra) hub as a standard Wire v1 spoke — with **zero kernel TUN drivers** and **zero administrator privileges required** (unless installing as a Windows Service). Inside a single binary, it embeds a `smoltcp` userspace IPv4/TCP stack, constant-time BLAKE2b-256 challenge-response auth, and native Windows **ConPTY** (`CreatePseudoConsole`) with Job Object process-tree cleanup.
+`subtty` connects any Windows, macOS, or Linux host behind NAT into an existing [Subnetra](https://github.com/jamiesun/subnetra) hub as a standard Wire v1 spoke — with **zero kernel TUN drivers** and **zero administrator privileges required** (unless installing as a system service). Inside a single binary, it embeds a `smoltcp` userspace IPv4/TCP stack, constant-time BLAKE2b-256 challenge-response auth, native ConPTY / POSIX PTY, clean piped JSON exec, recursive directory sync, TCP/SOCKS5 tunneling, clipboard sync, UI Automation inspection, and browser remote desktop.
 
 ## Highlights
 
 - **Zero-driver, single binary**: No WinTUN, no OpenSSH installation, no external DLLs.
-- **100% Subnetra Wire v1 conformant**: ChaCha20-Poly1305, native keyed BLAKE2b-256 KDF, forward-only boot epoch, 64-entry anti-replay window, XOR header obfuscation, and de-periodized NAT keepalive — mechanically verified against Subnetra's `protocol-vectors.json` KAT suite.
-- **Full Windows CLI (ConPTY)**: Native `powershell.exe` / `cmd.exe` interactive TTY with ANSI colors, Tab completion, `Ctrl+C`, terminal resize, UTF-8, and single-command `exec` with exit codes.
-- **No config file required**: Launch directly with CLI flags; omit `--psk` to enter the PSK interactively in hidden password mode after pressing Enter.
-- **Debug mode (`--debug`)**: Immediately prints a complete runtime status banner (with non-secret PSK fingerprint) and echoes live packet/session/PTY logs.
-- **Windows Service mode**: Native Win32 SCM `install`, `uninstall`, `start`, `stop`, and `status`.
+- **100% Subnetra Wire v1 conformant**: ChaCha20-Poly1305, keyed BLAKE2b-256 KDF, forward-only boot epoch, 64-entry anti-replay window, XOR header obfuscation, and de-periodized NAT keepalive — mechanically verified against Subnetra's `protocol-vectors.json` KAT suite.
+- **One-command Subgrid enrollment (`subtty join`)**: Enroll directly against a [Subgrid](https://github.com/jamiesun/subgrid) control plane using a scoped pre-auth token, verify the signed sync envelope, write `0600` config, and optionally install + start the background service.
+- **Multi-host inventory (`subtty hosts` & `-H <alias>`)**: Manage named targets in `~/.config/subtty/hosts.json` (`0600`) with seamless fallback to `<alias>.env`, redacted listings, and global `-H` / `--host` targeting.
+- **Full CLI + clean `exec --json`**: Native `powershell.exe` / `cmd.exe` / POSIX PTY interactive shells AND non-PTY piped `exec --json` returning separated `stdout`, `stderr`, `exit_code`, and `duration_ms`.
+- **Files, directories, TCP forwards & SOCKS5**: 32 KB streaming BLAKE2b-256 verified `put`/`get` (single file or `-r` recursive directory), SSH-style `forward -L`, and RFC 1928 `socks` proxy.
+- **Agent-native GUI, UI tree & clipboard**: Window focus (`screen focus`), UI Automation / Accessibility tree inspection (`screen ui`), window/region cropped screenshots (`screen shot --window/--crop`), clipboard sync (`clip get|set`), and Session 0 → Session 1+ Windows Service proxying.
+- **Operational readiness**: Live `subtty info` telemetry, rotating 10 MiB JSONL `--audit-log`, and verified detached `subtty upgrade` with `.bak` rollback.
 
 ## Quick Start
 
@@ -21,11 +23,11 @@
 .\subtty.exe --hub 203.0.113.1:18020 --id 10 --ip 10.70.0.10/24 --debug
 ```
 
-When `--psk` is omitted, `subtty` prompts in the console:
-1. Press `Enter` to begin secret input;
-2. Paste or type the 64-hex PSK with echo disabled (hidden password mode).
+Or enroll in one command with a Subgrid pre-auth token:
 
-You can also pass `--psk <64-hex>`, set `SUBTTY_PSK`, or load a Subnetra-compatible `--config config.json`.
+```powershell
+.\subtty.exe join --server https://subgrid.example.com --token sg_enroll_... --install-service
+```
 
 ### 2. Install client (macOS / Linux via Homebrew) & built-in Agent Skill
 
@@ -37,43 +39,60 @@ brew install talkincode/tap/subtty
 subtty skill install
 ```
 
-### 3. Connect or execute remotely (env-injected secrets for Agents)
+### 3. Manage hosts & operate remotely
 
 ```bash
-# Inject secret via env (never expose plaintext PSK/token in CLI args)
+# Save a host alias (picks up SUBTTY_PSK / SUBTTY_TOKEN from env when omitted)
 export SUBTTY_PSK="<64-hex>"
-export SUBTTY_TARGET="10.70.0.10:2222"
+subtty hosts add win-office 10.70.0.10:2222 --note "Windows 11 workstation"
+subtty hosts list
 
-# Single command execution (returns remote exit code)
-subtty exec --timeout 30 -- "whoami; hostname"
+# Live remote telemetry
+subtty -H win-office info --json
+
+# Clean structured JSON command execution (non-PTY pipes, exact remote exit code)
+subtty -H win-office exec --json --timeout 30 -- "whoami; hostname"
 
 # Interactive shell (full PTY)
-subtty connect
+subtty -H win-office connect
 
-# Upload / download files (32 KB streaming chunks + BLAKE2b-256 verification)
-subtty put ./app.zip "C:\deploy\app.zip"
-subtty get "C:\logs\service.log" ./service.log
+# Upload / download files or recursive directories (-r) with BLAKE2b-256 verification
+subtty -H win-office put ./app.zip "C:\deploy\app.zip"
+subtty -H win-office put -r ./dist "C:\deploy\dist"
+subtty -H win-office get -r "C:\logs\app" ./local-logs
 
-# Agent-native GUI screenshot & input automation (JSON output)
-subtty screen shot --out screen.jpg --scale 0.75 --json
-subtty screen windows --json
-subtty screen click 640 360 --space 1440x810 --json
-subtty screen type "hello" --json
-subtty screen key "win+r" --json
+# TCP port forwarding & SOCKS5 proxy
+subtty -H win-office forward -L 13389:127.0.0.1:3389
+subtty -H win-office socks 127.0.0.1:1080
+
+# Remote clipboard sync
+subtty -H win-office clip set "hello"
+subtty -H win-office clip get
+
+# Agent-native GUI inspection, focus, cropped screenshots & input
+subtty -H win-office screen windows --json
+subtty -H win-office screen focus 123456 --json
+subtty -H win-office screen ui --window 123456 --depth 5 --json
+subtty -H win-office screen shot --window 123456 --out win.jpg --json
+subtty -H win-office screen shot --crop 0,0,800,600 --out region.jpg --json
+subtty -H win-office screen click 640 360 --space 1440x810 --json
 
 # Lightweight browser remote desktop viewer (zero GUI dependencies)
-subtty desktop 10.70.0.10:2222
+subtty -H win-office desktop
+
+# Remote self-upgrade (uploads with BLAKE2b-256 check, backs up .bak, restarts service)
+subtty -H win-office upgrade ./subtty-windows-amd64.exe --service-name subtty
 ```
 
-### 3. Install as a Windows Service (Administrator)
+### 4. Install as a Background Service (Windows / macOS / Linux)
 
 ```powershell
-.\subtty.exe service install --name subtty --hub 203.0.113.1:18020 --id 10 --ip 10.70.0.10/24
+.\subtty.exe service install --name subtty --hub 203.0.113.1:18020 --id 10 --ip 10.70.0.10/24 --audit-log C:\ProgramData\subtty\audit.jsonl
 .\subtty.exe service start --name subtty
 .\subtty.exe service status --name subtty
 ```
 
-> `service install` writes the resolved config to `%ProgramData%\subtty\config.json` (or `--config <path>`) so the PSK is **never** exposed in the Windows Service command line.
+> `service install` writes the resolved config to `%ProgramData%\subtty\config.json` (Windows), `~/.config/subtty/<name>.json` (macOS), or `/etc/subtty/config.json` (Linux) with `0600` permissions on Unix so the PSK is **never** exposed in process arguments.
 
 ## Build & Cross-Compile
 
@@ -81,11 +100,16 @@ subtty desktop 10.70.0.10:2222
 # Run unit + Subnetra Wire v1 KAT + end-to-end tunnel/PTY tests
 cargo test
 
+# Lint with zero warnings
+cargo clippy --all-targets -- -D warnings
+
 # Native release binary (macOS/Linux client & agent)
 cargo build --release
 
-# Cross-compile single-file Windows x86_64 binary from macOS/Linux
+# Cross-compile static single-file binaries from macOS/Linux
 cargo zigbuild --target x86_64-pc-windows-gnu --release
+cargo zigbuild --target x86_64-unknown-linux-musl --release
+cargo zigbuild --target aarch64-unknown-linux-musl --release
 ```
 
 ## License

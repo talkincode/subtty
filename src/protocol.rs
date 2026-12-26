@@ -6,7 +6,7 @@
 //! Handshake:
 //!   1. Server -> Client: `AUTH_CHALLENGE` (32-byte CSPRNG nonce)
 //!   2. Client -> Server: `AUTH_RESPONSE`
-//!        `[proof: 32B][mode: u8][cols: u16 BE][rows: u16 BE][cmd_len: u16 BE][cmd_utf8...]`
+//!      `[proof: 32B][mode: u8][cols: u16 BE][rows: u16 BE][cmd_len: u16 BE][cmd_utf8...]`
 //!      where `proof = BLAKE2b-256(key = auth_key, msg = "subtty-auth-v1" || nonce)`
 //!   3. Server -> Client: `AUTH_OK` (empty) or `AUTH_ERR` (UTF-8 reason)
 //!
@@ -51,6 +51,12 @@ pub enum SessionMode {
     FilePut = 2,
     FileGet = 3,
     Screen = 4,
+    TcpForward = 5,
+    DirPut = 6,
+    DirGet = 7,
+    ExecJson = 8,
+    NodeInfo = 9,
+    SelfUpgrade = 10,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -217,6 +223,12 @@ pub fn read_frame<R: Read>(r: &mut R) -> io::Result<Frame> {
                 2 => SessionMode::FilePut,
                 3 => SessionMode::FileGet,
                 4 => SessionMode::Screen,
+                5 => SessionMode::TcpForward,
+                6 => SessionMode::DirPut,
+                7 => SessionMode::DirGet,
+                8 => SessionMode::ExecJson,
+                9 => SessionMode::NodeInfo,
+                10 => SessionMode::SelfUpgrade,
                 _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid mode")),
             };
             let cols = u16::from_be_bytes([payload[33], payload[34]]);
@@ -336,6 +348,48 @@ mod tests {
                 cols: 120,
                 rows: 40,
                 command: "whoami".to_string(),
+            }),
+            Frame::AuthResponse(AuthRequest {
+                proof,
+                mode: SessionMode::TcpForward,
+                cols: 80,
+                rows: 24,
+                command: "127.0.0.1:80".to_string(),
+            }),
+            Frame::AuthResponse(AuthRequest {
+                proof,
+                mode: SessionMode::DirPut,
+                cols: 80,
+                rows: 24,
+                command: "/tmp/dir".to_string(),
+            }),
+            Frame::AuthResponse(AuthRequest {
+                proof,
+                mode: SessionMode::DirGet,
+                cols: 80,
+                rows: 24,
+                command: "/tmp/dir".to_string(),
+            }),
+            Frame::AuthResponse(AuthRequest {
+                proof,
+                mode: SessionMode::ExecJson,
+                cols: 80,
+                rows: 24,
+                command: "echo hi".to_string(),
+            }),
+            Frame::AuthResponse(AuthRequest {
+                proof,
+                mode: SessionMode::NodeInfo,
+                cols: 80,
+                rows: 24,
+                command: String::new(),
+            }),
+            Frame::AuthResponse(AuthRequest {
+                proof,
+                mode: SessionMode::SelfUpgrade,
+                cols: 80,
+                rows: 24,
+                command: "/tmp/subtty.new".to_string(),
             }),
             Frame::AuthOk,
             Frame::AuthErr("unauthorized".to_string()),

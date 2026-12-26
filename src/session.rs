@@ -1,6 +1,7 @@
 //! Authenticated remote PTY / command-execution session handler.
 
-use crate::netstack::ChannelStream;
+use crate::audit::AuditLogger;
+use crate::netstack::{ChannelStream, NetStats};
 use crate::protocol::{
     generate_nonce, read_frame, verify_auth_proof, write_frame, Frame, SessionMode, FILE_CHUNK_SIZE,
 };
@@ -8,25 +9,44 @@ use crate::pty::PtyProcess;
 use crate::wire::Key;
 use blake2::digest::{consts::U32, Digest};
 use blake2::Blake2b;
+use serde::Deserialize;
 use std::fs::{self, File};
 use std::io::{Read, Write};
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Instant;
 use subtle::ConstantTimeEq;
+
+/// Shared runtime context passed into every accepted TCP session.
+#[derive(Clone)]
+pub struct SessionContext {
+    pub auth_key: Key,
+    pub shell: String,
+    pub overlay_ip: Ipv4Addr,
+    pub listen_port: u16,
+    pub service_name: String,
+    pub start_time: Instant,
+    pub stats: Arc<NetStats>,
+    pub audit: AuditLogger,
+    pub debug: bool,
+}
+
+#[derive(Deserialize)]
+struct SelfUpgradePayload {
+    staged_path: String,
+    #[serde(default)]
+    service_name: Option<String>,
+}
 
 /// Handle one accepted TCP session:
 ///   1. Send 32-byte CSPRNG challenge
 ///   2. Verify BLAKE2b-256 auth proof in constant time
-///   3. Spawn ConPTY (Windows) or POSIX PTY (Unix)
-///   4. Bridge `DATA` / `RESIZE` / `PING` frames until shell exits, then emit `EXIT(code)`
-pub fn handle_channel_session(
-    mut stream: ChannelStream,
-    auth_key: Key,
-    shell: String,
-    debug: bool,
-) {
+///   3. Dispatch by `SessionMode` (PTY, ExecJson, File/Dir transfer, Screen/Clip/UIA, TcpForward, NodeInfo, SelfUpgrade)
+pub fn handle_channel_session(mut stream: ChannelStream, ctx: SessionContext) {
     let peer = stream.peer_addr().to_string();
+    let debug = ctx.debug;
 
     let nonce = match generate_nonce() {
         Ok(n) => n,
@@ -51,6 +71,7 @@ pub fn handle_channel_session(
             if debug {
                 eprintln!("[WARN] [{peer}] unexpected handshake frame: {other:?}");
             }
+            ctx.audit.log(&peer, "auth", "unexpected handshake frame", false);
             let _ = write_frame(&mut stream, &Frame::AuthErr("expected AUTH_RESPONSE".into()));
             return;
         }
@@ -62,10 +83,11 @@ pub fn handle_channel_session(
         }
     };
 
-    if !verify_auth_proof(&auth_key, &nonce, &req.proof) {
+    if !verify_auth_proof(&ctx.auth_key, &nonce, &req.proof) {
         if debug {
             eprintln!("[WARN] [{peer}] authentication FAILED (invalid proof)");
         }
+        ctx.audit.log(&peer, "auth", "invalid proof", false);
         let _ = write_frame(&mut stream, &Frame::AuthErr("authentication failed".into()));
         return;
     }
@@ -79,25 +101,120 @@ pub fn handle_channel_session(
 
     match req.mode {
         SessionMode::FilePut => {
-            handle_file_put(&mut stream, &req.command, &peer, debug);
+            let ok = handle_file_put(&mut stream, &req.command, &peer, debug);
+            ctx.audit.log(&peer, "file_put", &req.command, ok);
             return;
         }
         SessionMode::FileGet => {
-            handle_file_get(&mut stream, &req.command, &peer, debug);
+            let ok = handle_file_get(&mut stream, &req.command, &peer, debug);
+            ctx.audit.log(&peer, "file_get", &req.command, ok);
+            return;
+        }
+        SessionMode::DirPut => {
+            let ok = crate::archive::handle_dir_put(&mut stream, &req.command, &peer, debug);
+            ctx.audit.log(&peer, "dir_put", &req.command, ok);
+            return;
+        }
+        SessionMode::DirGet => {
+            let ok = crate::archive::handle_dir_get(&mut stream, &req.command, &peer, debug);
+            ctx.audit.log(&peer, "dir_get", &req.command, ok);
             return;
         }
         SessionMode::Screen => {
-            handle_screen_session(&mut stream, &peer, debug);
+            handle_screen_session(&mut stream, &peer, &ctx.audit, debug);
+            return;
+        }
+        SessionMode::TcpForward => {
+            ctx.audit.log(
+                &peer,
+                "tcp_forward",
+                &req.command,
+                !req.command.trim().is_empty(),
+            );
+            crate::tunnel::handle_tcp_forward(stream, &req.command, debug);
+            return;
+        }
+        SessionMode::ExecJson => {
+            if debug {
+                eprintln!("[INFO] [{peer}] exec_json -> {:?}", req.command);
+            }
+            let out = crate::exec_pipe::run_exec_pipe(&ctx.shell, &req.command);
+            ctx.audit.log(&peer, "exec_json", &req.command, out.ok);
+            let json = serde_json::to_string(&out).unwrap_or_else(|_| {
+                r#"{"ok":false,"exit_code":-1,"duration_ms":0,"stdout":"","stderr":"serialize error"}"#
+                    .to_string()
+            });
+            let _ = write_frame(&mut stream, &Frame::ScreenResp(json));
+            return;
+        }
+        SessionMode::NodeInfo => {
+            let info = crate::audit::collect_node_info(
+                ctx.overlay_ip,
+                ctx.listen_port,
+                ctx.start_time,
+                &ctx.stats,
+            );
+            ctx.audit.log(&peer, "node_info", &info.version, true);
+            let json = serde_json::to_string(&info).unwrap_or_else(|_| "{}".to_string());
+            let _ = write_frame(&mut stream, &Frame::ScreenResp(json));
+            return;
+        }
+        SessionMode::SelfUpgrade => {
+            let (staged_path, svc_name) = if req.command.trim_start().starts_with('{') {
+                match serde_json::from_str::<SelfUpgradePayload>(&req.command) {
+                    Ok(p) => (
+                        p.staged_path,
+                        p.service_name
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| ctx.service_name.clone()),
+                    ),
+                    Err(e) => {
+                        let msg = format!("invalid self-upgrade payload: {e}");
+                        ctx.audit.log(&peer, "self_upgrade", &msg, false);
+                        let resp = serde_json::json!({"ok": false, "error": msg}).to_string();
+                        let _ = write_frame(&mut stream, &Frame::ScreenResp(resp));
+                        return;
+                    }
+                }
+            } else {
+                (req.command.clone(), ctx.service_name.clone())
+            };
+
+            if debug {
+                eprintln!(
+                    "[INFO] [{peer}] self_upgrade -> staged='{staged_path}' service='{svc_name}'"
+                );
+            }
+            let res = crate::audit::trigger_self_upgrade(&staged_path, &svc_name);
+            ctx.audit.log(
+                &peer,
+                "self_upgrade",
+                &format!("service={svc_name} staged={staged_path}"),
+                res.is_ok(),
+            );
+            let resp = match res {
+                Ok(message) => serde_json::json!({"ok": true, "message": message}).to_string(),
+                Err(error) => serde_json::json!({"ok": false, "error": error}).to_string(),
+            };
+            let _ = write_frame(&mut stream, &Frame::ScreenResp(resp));
             return;
         }
         SessionMode::Interactive | SessionMode::Exec => {}
     }
 
     let cmd_opt = match req.mode {
-        SessionMode::Interactive => None,
-        SessionMode::Exec => Some(req.command.as_str()),
-        SessionMode::FilePut | SessionMode::FileGet | SessionMode::Screen => unreachable!(),
+        SessionMode::Interactive => {
+            ctx.audit.log(&peer, "connect", &ctx.shell, true);
+            None
+        }
+        SessionMode::Exec => {
+            ctx.audit.log(&peer, "exec", &req.command, true);
+            Some(req.command.as_str())
+        }
+        _ => unreachable!(),
     };
+
+    let shell = ctx.shell;
 
     if debug {
         eprintln!(
@@ -216,10 +333,10 @@ fn atomic_replace(tmp: &Path, dest: &Path) -> std::io::Result<()> {
     fs::rename(tmp, dest)
 }
 
-fn handle_file_put(stream: &mut ChannelStream, remote_path: &str, peer: &str, debug: bool) {
+fn handle_file_put(stream: &mut ChannelStream, remote_path: &str, peer: &str, debug: bool) -> bool {
     if remote_path.trim().is_empty() {
         let _ = write_frame(stream, &Frame::FileErr("empty remote path".into()));
-        return;
+        return false;
     }
     let dest = Path::new(remote_path);
     if let Some(parent) = dest.parent() {
@@ -229,7 +346,7 @@ fn handle_file_put(stream: &mut ChannelStream, remote_path: &str, peer: &str, de
                     stream,
                     &Frame::FileErr(format!("create_dir_all failed: {e}")),
                 );
-                return;
+                return false;
             }
         }
     }
@@ -241,13 +358,13 @@ fn handle_file_put(stream: &mut ChannelStream, remote_path: &str, peer: &str, de
                 stream,
                 &Frame::FileErr(format!("expected FILE_META, got {other:?}")),
             );
-            return;
+            return false;
         }
         Err(e) => {
             if debug {
                 eprintln!("[DEBUG] [{peer}] put read meta failed: {e}");
             }
-            return;
+            return false;
         }
     };
 
@@ -263,7 +380,7 @@ fn handle_file_put(stream: &mut ChannelStream, remote_path: &str, peer: &str, de
                 stream,
                 &Frame::FileErr(format!("failed to create temp file: {e}")),
             );
-            return;
+            return false;
         }
     };
 
@@ -277,7 +394,7 @@ fn handle_file_put(stream: &mut ChannelStream, remote_path: &str, peer: &str, de
                     drop(file);
                     let _ = fs::remove_file(&tmp_path);
                     let _ = write_frame(stream, &Frame::FileErr(format!("write failed: {e}")));
-                    return;
+                    return false;
                 }
                 hasher.update(&chunk);
                 written += chunk.len() as u64;
@@ -290,7 +407,7 @@ fn handle_file_put(stream: &mut ChannelStream, remote_path: &str, peer: &str, de
                     stream,
                     &Frame::FileErr(format!("unexpected frame during put: {other:?}")),
                 );
-                return;
+                return false;
             }
             Err(e) => {
                 drop(file);
@@ -298,7 +415,7 @@ fn handle_file_put(stream: &mut ChannelStream, remote_path: &str, peer: &str, de
                 if debug {
                     eprintln!("[DEBUG] [{peer}] put stream error: {e}");
                 }
-                return;
+                return false;
             }
         }
     };
@@ -307,7 +424,7 @@ fn handle_file_put(stream: &mut ChannelStream, remote_path: &str, peer: &str, de
         drop(file);
         let _ = fs::remove_file(&tmp_path);
         let _ = write_frame(stream, &Frame::FileErr(format!("sync failed: {e}")));
-        return;
+        return false;
     }
     drop(file);
 
@@ -319,32 +436,33 @@ fn handle_file_put(stream: &mut ChannelStream, remote_path: &str, peer: &str, de
                 "size mismatch: expected {expected_size}, got {written}"
             )),
         );
-        return;
+        return false;
     }
 
     let actual = hasher.finalize();
     if !bool::from(actual.as_slice().ct_eq(&expected_hash)) {
         let _ = fs::remove_file(&tmp_path);
         let _ = write_frame(stream, &Frame::FileErr("BLAKE2b-256 checksum mismatch".into()));
-        return;
+        return false;
     }
 
     if let Err(e) = atomic_replace(&tmp_path, dest) {
         let _ = fs::remove_file(&tmp_path);
         let _ = write_frame(stream, &Frame::FileErr(format!("rename failed: {e}")));
-        return;
+        return false;
     }
 
     let _ = write_frame(stream, &Frame::FileOk);
     if debug {
         eprintln!("[INFO] [{peer}] file put complete -> {remote_path} ({written} bytes verified)");
     }
+    true
 }
 
-fn handle_file_get(stream: &mut ChannelStream, remote_path: &str, peer: &str, debug: bool) {
+fn handle_file_get(stream: &mut ChannelStream, remote_path: &str, peer: &str, debug: bool) -> bool {
     if remote_path.trim().is_empty() {
         let _ = write_frame(stream, &Frame::FileErr("empty remote path".into()));
-        return;
+        return false;
     }
     let mut file = match File::open(remote_path) {
         Ok(f) => f,
@@ -353,14 +471,14 @@ fn handle_file_get(stream: &mut ChannelStream, remote_path: &str, peer: &str, de
                 stream,
                 &Frame::FileErr(format!("failed to open '{remote_path}': {e}")),
             );
-            return;
+            return false;
         }
     };
     let size = match file.metadata() {
         Ok(m) => m.len(),
         Err(e) => {
             let _ = write_frame(stream, &Frame::FileErr(format!("metadata failed: {e}")));
-            return;
+            return false;
         }
     };
 
@@ -369,7 +487,7 @@ fn handle_file_get(stream: &mut ChannelStream, remote_path: &str, peer: &str, de
     }
 
     if write_frame(stream, &Frame::FileMeta(size)).is_err() {
-        return;
+        return false;
     }
 
     let mut hasher = Blake2b::<U32>::new();
@@ -380,12 +498,12 @@ fn handle_file_get(stream: &mut ChannelStream, remote_path: &str, peer: &str, de
             Ok(n) => {
                 hasher.update(&buf[..n]);
                 if write_frame(stream, &Frame::Data(buf[..n].to_vec())).is_err() {
-                    return;
+                    return false;
                 }
             }
             Err(e) => {
                 let _ = write_frame(stream, &Frame::FileErr(format!("read failed: {e}")));
-                return;
+                return false;
             }
         }
     }
@@ -394,23 +512,64 @@ fn handle_file_get(stream: &mut ChannelStream, remote_path: &str, peer: &str, de
     let mut hash = [0u8; 32];
     hash.copy_from_slice(&digest);
     if write_frame(stream, &Frame::FileDone(hash)).is_err() {
-        return;
+        return false;
     }
 
     let _ = read_frame(stream);
     if debug {
         eprintln!("[INFO] [{peer}] file get complete <- {remote_path} ({size} bytes)");
     }
+    true
 }
 
-fn handle_screen_session(stream: &mut ChannelStream, peer: &str, debug: bool) {
+fn audit_screen_op(req: &crate::screen::ScreenRequest) -> (&'static str, String) {
+    use crate::screen::ScreenRequest;
+    match req {
+        ScreenRequest::Shot { window, crop, .. } => {
+            ("screen_shot", format!("window={window:?} crop={crop:?}"))
+        }
+        ScreenRequest::Windows => ("screen_windows", String::new()),
+        ScreenRequest::Click {
+            x,
+            y,
+            button,
+            double,
+            ..
+        } => ("screen_click", format!("{x},{y} btn={button} double={double}")),
+        ScreenRequest::Move { x, y, .. } => ("screen_move", format!("{x},{y}")),
+        ScreenRequest::Drag { x1, y1, x2, y2, .. } => {
+            ("screen_drag", format!("{x1},{y1}->{x2},{y2}"))
+        }
+        ScreenRequest::Scroll { delta, .. } => ("screen_scroll", format!("delta={delta}")),
+        ScreenRequest::Type { text } => ("screen_type", format!("len={}", text.len())),
+        ScreenRequest::Key { combo } => ("screen_key", combo.clone()),
+        ScreenRequest::Focus { hwnd } => ("screen_focus", format!("hwnd={hwnd}")),
+        ScreenRequest::UiTree {
+            hwnd,
+            max_depth,
+            max_nodes,
+        } => (
+            "screen_ui_tree",
+            format!("hwnd={hwnd:?} depth={max_depth} max={max_nodes}"),
+        ),
+        ScreenRequest::ClipGet => ("clip_get", String::new()),
+        ScreenRequest::ClipSet { text } => ("clip_set", format!("len={}", text.len())),
+    }
+}
+
+fn handle_screen_session(
+    stream: &mut ChannelStream,
+    peer: &str,
+    audit: &AuditLogger,
+    debug: bool,
+) {
     use crate::screen::{handle_request, ScreenRequest, ScreenResponse, ShotResult};
 
     if debug {
         eprintln!("[INFO] [{peer}] screen/desktop session started");
     }
 
-    // On Windows Service (Session 0), proxy screen/input frames through a Session 1+ helper
+    // On Windows Service (Session 0), proxy screen/input/clipboard/UIA frames through a Session 1+ helper
     #[cfg(windows)]
     let mut helper = if crate::screen::session0::is_session_zero() {
         match crate::screen::session0::Session1Helper::spawn() {
@@ -424,6 +583,7 @@ fn handle_screen_session(stream: &mut ChannelStream, peer: &str, debug: bool) {
                 if debug {
                     eprintln!("[WARN] [{peer}] failed to spawn Session 1+ screen-helper: {e}");
                 }
+                audit.log(peer, "screen_helper", &e, false);
                 let err = serde_json::to_string(&ScreenResponse::err(e)).unwrap();
                 let _ = write_frame(stream, &Frame::ScreenResp(err));
                 return;
@@ -436,15 +596,34 @@ fn handle_screen_session(stream: &mut ChannelStream, peer: &str, debug: bool) {
     loop {
         match read_frame(stream) {
             Ok(frame @ Frame::ScreenReq(_)) => {
+                let Frame::ScreenReq(ref json) = frame else {
+                    unreachable!()
+                };
+                let parsed_req = serde_json::from_str::<ScreenRequest>(json);
+
                 #[cfg(windows)]
                 if let Some(ref mut h) = helper {
+                    let audit_meta = parsed_req.as_ref().ok().map(audit_screen_op);
                     match h.exchange(&frame) {
                         Ok(reply) => {
+                            let ok = match &reply {
+                                Frame::ScreenFrame { .. } => true,
+                                Frame::ScreenResp(r) => serde_json::from_str::<ScreenResponse>(r)
+                                    .map(|sr| sr.ok)
+                                    .unwrap_or(false),
+                                _ => false,
+                            };
+                            if let Some((op, detail)) = audit_meta {
+                                audit.log(peer, op, &detail, ok);
+                            }
                             if write_frame(stream, &reply).is_err() {
                                 break;
                             }
                         }
                         Err(e) => {
+                            if let Some((op, detail)) = audit_meta {
+                                audit.log(peer, op, &detail, false);
+                            }
                             let err = serde_json::to_string(&ScreenResponse::err(format!(
                                 "screen-helper IPC error: {e}"
                             )))
@@ -456,8 +635,7 @@ fn handle_screen_session(stream: &mut ChannelStream, peer: &str, debug: bool) {
                     continue;
                 }
 
-                let Frame::ScreenReq(json) = frame else { unreachable!() };
-                let req: ScreenRequest = match serde_json::from_str(&json) {
+                let req = match parsed_req {
                     Ok(r) => r,
                     Err(e) => {
                         let err = serde_json::to_string(&ScreenResponse::err(format!(
@@ -470,16 +648,12 @@ fn handle_screen_session(stream: &mut ChannelStream, peer: &str, debug: bool) {
                         continue;
                     }
                 };
+                let (audit_op, audit_detail) = audit_screen_op(&req);
 
                 match handle_request(req) {
                     Ok(Ok(ShotResult::Unchanged { hash })) => {
-                        let resp = ScreenResponse {
-                            ok: true,
-                            error: None,
-                            unchanged: Some(true),
-                            hash: Some(hash),
-                            windows: None,
-                        };
+                        audit.log(peer, audit_op, &audit_detail, true);
+                        let resp = ScreenResponse::unchanged(hash);
                         let resp_json = serde_json::to_string(&resp).unwrap();
                         if write_frame(stream, &Frame::ScreenResp(resp_json)).is_err() {
                             break;
@@ -493,6 +667,7 @@ fn handle_screen_session(stream: &mut ChannelStream, peer: &str, debug: bool) {
                         meta,
                         jpeg,
                     })) => {
+                        audit.log(peer, audit_op, &audit_detail, true);
                         let meta_json = serde_json::to_string(&meta).unwrap_or_default();
                         if write_frame(
                             stream,
@@ -511,12 +686,14 @@ fn handle_screen_session(stream: &mut ChannelStream, peer: &str, debug: bool) {
                         }
                     }
                     Ok(Err(resp)) => {
+                        audit.log(peer, audit_op, &audit_detail, resp.ok);
                         let resp_json = serde_json::to_string(&resp).unwrap();
                         if write_frame(stream, &Frame::ScreenResp(resp_json)).is_err() {
                             break;
                         }
                     }
                     Err(e) => {
+                        audit.log(peer, audit_op, &audit_detail, false);
                         let err = serde_json::to_string(&ScreenResponse::err(e)).unwrap();
                         if write_frame(stream, &Frame::ScreenResp(err)).is_err() {
                             break;

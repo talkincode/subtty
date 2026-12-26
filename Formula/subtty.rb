@@ -1,21 +1,21 @@
 class Subtty < Formula
-  desc "Cross-platform remote CLI, file transfer & Agent-native desktop (Windows/macOS/Linux) over Subnetra Wire v1"
+  desc "Cross-platform remote CLI, tunnel, file sync & Agent-native desktop (Windows/macOS/Linux) over Subnetra Wire v1"
   homepage "https://github.com/talkincode/subtty"
-  version "0.3.0"
+  version "0.4.0"
   license "MIT"
 
   on_macos do
-    url "https://github.com/talkincode/subtty/releases/download/v0.3.0/subtty-v0.3.0-darwin-arm64.tar.gz"
-    sha256 "885b72257d926cac2483f8ed134a2be072e19cd1f0a955603ee33c653eae6d33"
+    url "https://github.com/talkincode/subtty/releases/download/v0.4.0/subtty-v0.4.0-darwin-arm64.tar.gz"
+    sha256 "b64cf61b5adcdc4bc35f51ea9985f6728a3b23d7d6745faf1b7c2700c33f9f6f"
   end
 
   on_linux do
     if Hardware::CPU.arm?
-      url "https://github.com/talkincode/subtty/releases/download/v0.3.0/subtty-v0.3.0-linux-arm64.tar.gz"
-      sha256 "dec48d10de4abb044a8a3f2d4dd1f308784366e1308c07cfa4bfb91b79517734"
+      url "https://github.com/talkincode/subtty/releases/download/v0.4.0/subtty-v0.4.0-linux-arm64.tar.gz"
+      sha256 "f048a9c23e87f0999b3be9515f86f1292b854be4ddbde07d44a75c28a3377870"
     else
-      url "https://github.com/talkincode/subtty/releases/download/v0.3.0/subtty-v0.3.0-linux-amd64.tar.gz"
-      sha256 "61ff867b3c0dda6ad108b5be4e5a5d62a43370acf962230ab2c77f62c7a84c54"
+      url "https://github.com/talkincode/subtty/releases/download/v0.4.0/subtty-v0.4.0-linux-amd64.tar.gz"
+      sha256 "dc02d64d3f0c5e316d209b57d2d5541f43df26e835a51c8f6d5a474807075963"
     end
   end
 
