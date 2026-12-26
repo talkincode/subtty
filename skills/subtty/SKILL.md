@@ -79,7 +79,7 @@ subtty screen key "ctrl+shift+esc" --json
 subtty desktop 10.70.0.10:2222
 ```
 
-- **Windows Session 0 note**: Desktop capture and `SendInput` require `subtty.exe` to run inside an interactive user desktop session (not Session 0 Windows Service).
+- **Windows Service (Session 0) supported automatically**: When `subtty.exe` runs as `LocalSystem` in Session 0, it automatically proxies screen capture and `SendInput` into the active console session (`winsta0\default`).
 
 ## Windows host setup reference
 

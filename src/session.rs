@@ -410,9 +410,53 @@ fn handle_screen_session(stream: &mut ChannelStream, peer: &str, debug: bool) {
         eprintln!("[INFO] [{peer}] screen/desktop session started");
     }
 
+    // On Windows Service (Session 0), proxy screen/input frames through a Session 1+ helper
+    #[cfg(windows)]
+    let mut helper = if crate::screen::session0::is_session_zero() {
+        match crate::screen::session0::Session1Helper::spawn() {
+            Ok(h) => {
+                if debug {
+                    eprintln!("[INFO] [{peer}] spawned Session 1+ screen-helper");
+                }
+                Some(h)
+            }
+            Err(e) => {
+                if debug {
+                    eprintln!("[WARN] [{peer}] failed to spawn Session 1+ screen-helper: {e}");
+                }
+                let err = serde_json::to_string(&ScreenResponse::err(e)).unwrap();
+                let _ = write_frame(stream, &Frame::ScreenResp(err));
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
     loop {
         match read_frame(stream) {
-            Ok(Frame::ScreenReq(json)) => {
+            Ok(frame @ Frame::ScreenReq(_)) => {
+                #[cfg(windows)]
+                if let Some(ref mut h) = helper {
+                    match h.exchange(&frame) {
+                        Ok(reply) => {
+                            if write_frame(stream, &reply).is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            let err = serde_json::to_string(&ScreenResponse::err(format!(
+                                "screen-helper IPC error: {e}"
+                            )))
+                            .unwrap();
+                            let _ = write_frame(stream, &Frame::ScreenResp(err));
+                            break;
+                        }
+                    }
+                    continue;
+                }
+
+                let Frame::ScreenReq(json) = frame else { unreachable!() };
                 let req: ScreenRequest = match serde_json::from_str(&json) {
                     Ok(r) => r,
                     Err(e) => {

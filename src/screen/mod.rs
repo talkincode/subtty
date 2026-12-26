@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 mod windows;
 #[cfg(windows)]
 use windows as backend;
+#[cfg(windows)]
+pub mod session0;
 
 #[cfg(not(windows))]
 mod stub;

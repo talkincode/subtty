@@ -738,6 +738,70 @@ fn cmd_desktop(args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
+fn cmd_screen_helper() -> Result<(), String> {
+    use std::io;
+    use subtty::protocol::{read_frame, write_frame, Frame};
+    use subtty::screen::{handle_request, ScreenRequest, ScreenResponse, ShotResult};
+
+    let mut stdin = io::stdin().lock();
+    let mut stdout = io::stdout().lock();
+
+    loop {
+        match read_frame(&mut stdin) {
+            Ok(Frame::ScreenReq(json)) => {
+                let req: ScreenRequest = match serde_json::from_str(&json) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let err = serde_json::to_string(&ScreenResponse::err(format!(
+                            "invalid screen request: {e}"
+                        )))
+                        .unwrap();
+                        if write_frame(&mut stdout, &Frame::ScreenResp(err)).is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                };
+                let reply = match handle_request(req) {
+                    Ok(Ok(ShotResult::Unchanged { hash })) => Frame::ScreenResp(
+                        serde_json::to_string(&ScreenResponse {
+                            ok: true,
+                            error: None,
+                            unchanged: Some(true),
+                            hash: Some(hash),
+                            windows: None,
+                        })
+                        .unwrap(),
+                    ),
+                    Ok(Ok(ShotResult::Frame {
+                        width,
+                        height,
+                        real_width,
+                        real_height,
+                        meta,
+                        jpeg,
+                    })) => Frame::ScreenFrame {
+                        width,
+                        height,
+                        real_width,
+                        real_height,
+                        meta_json: serde_json::to_string(&meta).unwrap_or_default(),
+                        jpeg,
+                    },
+                    Ok(Err(resp)) => Frame::ScreenResp(serde_json::to_string(&resp).unwrap()),
+                    Err(e) => Frame::ScreenResp(serde_json::to_string(&ScreenResponse::err(e)).unwrap()),
+                };
+                if write_frame(&mut stdout, &reply).is_err() {
+                    break;
+                }
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
@@ -757,6 +821,7 @@ fn main() -> ExitCode {
         "put" => cmd_file_transfer(&args[1..], true),
         "get" => cmd_file_transfer(&args[1..], false),
         "screen" => cmd_screen(&args[1..]),
+        "screen-helper" => cmd_screen_helper().map(|()| 0),
         "desktop" => cmd_desktop(&args[1..]),
         "skill" => cmd_skill(&args[1..]).map(|()| 0),
         s if s.starts_with('-') => cmd_agent(&args).map(|()| 0),
