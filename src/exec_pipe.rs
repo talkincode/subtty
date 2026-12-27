@@ -38,7 +38,11 @@ pub fn run_exec_pipe(shell: &str, command: &str) -> ExecJsonOutput {
     let mut cmd = build_pipe_command(effective_shell, command);
     cmd.stdin(Stdio::null());
 
-    match cmd.output() {
+    #[cfg(feature = "desktop")]
+    let result = cmd.output();
+    #[cfg(not(feature = "desktop"))]
+    let result = bounded_output(&mut cmd);
+    match result {
         Ok(out) => {
             let duration_ms = elapsed_ms(started);
             let exit_code = extract_exit_code(&out.status);
@@ -58,6 +62,38 @@ pub fn run_exec_pipe(shell: &str, command: &str) -> ExecJsonOutput {
             stderr: format!("failed to execute shell '{effective_shell}': {e}"),
         },
     }
+}
+
+// The JSON response is buffered. Bound both pipes before converting to
+// UTF-8 and serializing, and never report a truncated command as successful.
+#[cfg(not(feature = "desktop"))]
+fn bounded_output(cmd: &mut Command) -> std::io::Result<std::process::Output> {
+    use std::io::{self, Read};
+    let limit = if std::env::var_os("SUBTTY_TINY").is_some() { 32 * 1024 } else { 256 * 1024 };
+    let read = |pipe: &mut dyn Read| -> io::Result<Vec<u8>> {
+        let mut data = Vec::new();
+        pipe.take((limit + 1) as u64).read_to_end(&mut data)?;
+        if data.len() > limit {
+            return Err(io::Error::other("Lite JSON output limit exceeded, use file transfer"));
+        }
+        Ok(data)
+    };
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let mut err = child.stderr.take().expect("piped stderr");
+    let (stdout, stderr) = std::thread::scope(|scope| {
+        let worker = scope.spawn(move || read(&mut err));
+        let out = read(&mut child.stdout.take().expect("piped stdout"));
+        (out, worker.join().expect("stderr reader"))
+    });
+    let status = child.wait()?;
+    Ok(std::process::Output { status, stdout: stdout?, stderr: stderr? })
+}
+
+#[cfg(all(test, not(feature = "desktop"), unix))]
+#[test]
+fn oversized_json_output_reports_failure() {
+    let out = run_exec_pipe("/bin/sh", "head -c 300000 /dev/zero");
+    assert!(!out.ok && out.stderr.contains("output limit"));
 }
 
 fn elapsed_ms(started: Instant) -> u64 {

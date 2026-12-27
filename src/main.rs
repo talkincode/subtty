@@ -1,38 +1,37 @@
+mod agent_cli;
+use agent_cli::{cmd_agent, parse_agent_flags};
 use std::env;
 use std::io::{self, Read};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
-use std::thread;
-use std::time::Instant;
-use subtty::audit::AuditLogger;
 use subtty::client::{
     run_client, run_dir_get, run_dir_put, run_exec_json, run_file_get, run_file_put, run_forward,
     run_node_info, run_screen_single, run_socks5, run_upgrade,
 };
-use subtty::config::{AgentArgs, AgentConfig};
+use subtty::config::AgentConfig;
 use subtty::desktop::run_desktop_viewer;
 use subtty::hosts::{
     add_host, format_host_list, list_hosts_redacted, load_hosts, redact_auth_summary, remove_host,
     resolve_host, HostEntry,
 };
-use subtty::netstack::{run_tunnel_reactor, NetStats, ReactorConfig};
 use subtty::prompt::prompt_secret;
 use subtty::protocol::SessionMode;
 use subtty::screen::ScreenRequest;
 use subtty::service::{
-    execute_service_action, run_under_service_manager, ServiceAction, DEFAULT_SERVICE_NAME,
+    execute_service_action, ServiceAction, DEFAULT_SERVICE_NAME,
 };
-use subtty::session::{handle_channel_session, SessionContext};
 use subtty::tunnel::parse_forward_spec;
 use subtty::wire::{
-    current_boot_epoch, derive_default_auth_key, derive_token_auth_key, parse_psk_hex, WireLink,
+    derive_default_auth_key, derive_token_auth_key, parse_psk_hex,
 };
 
 const EMBEDDED_SKILL_MD: &str = include_str!("../skills/subtty/SKILL.md");
 
 fn print_usage() {
+    #[cfg(target_os = "linux")]
+    eprintln!("Local Linux desktop check: subtty screen permissions [--json]\nLinux graphical service: subtty service <install|start|status|stop|uninstall> --user [--name NAME]");
+    #[cfg(target_os = "macos")]
+    eprintln!("Local macOS checks: subtty screen <permissions|recovery> [--json]");
     eprintln!(
         r#"subtty {} — Ultra-lightweight Windows/Unix remote CLI, desktop & tunnel agent over Subnetra Wire v1
 
@@ -57,7 +56,7 @@ USAGE:
                                             Read or write the remote clipboard (set reads stdin if omitted)
   subtty [-H ALIAS] screen <OP> [IP:PORT] [OPTIONS]
                                             Remote GUI ops (shot|windows|focus|ui|click|move|drag|scroll|type|key)
-  subtty [-H ALIAS] desktop [IP:PORT] [OPTIONS]
+  subtty [-H ALIAS] desktop [IP:PORT] [--mac-login] [OPTIONS]
                                             Open lightweight browser desktop viewer (127.0.0.1)
   subtty [-H ALIAS] info [IP:PORT] [--json] Query live remote agent version, identity & Wire v1 stats
   subtty [-H ALIAS] upgrade [IP:PORT] <BINARY> [--service-name subtty] [--timeout 60] [--json]
@@ -101,158 +100,36 @@ CLIENT OPTIONS (prefer -H <alias> or SUBTTY_PSK / SUBTTY_TOKEN / SUBTTY_TARGET e
     );
 }
 
-fn parse_bool(s: &str) -> Result<bool, String> {
-    match s.to_ascii_lowercase().as_str() {
-        "true" | "1" | "yes" | "on" => Ok(true),
-        "false" | "0" | "no" | "off" => Ok(false),
-        _ => Err(format!("invalid boolean '{s}' (expected true/false)")),
-    }
-}
-
-fn parse_agent_flags(args: &[String]) -> Result<(AgentArgs, String), String> {
-    let mut out = AgentArgs::default();
-    let mut svc_name = DEFAULT_SERVICE_NAME.to_string();
-    let mut i = 0;
-    while i < args.len() {
-        let flag = args[i].as_str();
-        let next_val = |idx: &mut usize, name: &str| -> Result<String, String> {
-            *idx += 1;
-            args.get(*idx)
-                .cloned()
-                .ok_or_else(|| format!("missing value for {name}"))
-        };
-        match flag {
-            "--config" | "-c" => out.config_path = Some(next_val(&mut i, flag)?),
-            "--hub" => out.hub = Some(next_val(&mut i, flag)?),
-            "--hub-id" => {
-                let v = next_val(&mut i, flag)?;
-                out.hub_id = Some(
-                    v.parse()
-                        .map_err(|_| format!("invalid --hub-id '{v}'"))?,
-                );
-            }
-            "--id" => {
-                let v = next_val(&mut i, flag)?;
-                out.local_id = Some(v.parse().map_err(|_| format!("invalid --id '{v}'"))?);
-            }
-            "--ip" => out.overlay_ip = Some(next_val(&mut i, flag)?),
-            "--psk" => out.psk = Some(next_val(&mut i, flag)?),
-            "--prompt-psk" => out.prompt_psk = true,
-            "--token" => out.token = Some(next_val(&mut i, flag)?),
-            "--port" | "-p" => {
-                let v = next_val(&mut i, flag)?;
-                out.listen_port = Some(v.parse().map_err(|_| format!("invalid --port '{v}'"))?);
-            }
-            "--mtu" => {
-                let v = next_val(&mut i, flag)?;
-                out.mtu = Some(v.parse().map_err(|_| format!("invalid --mtu '{v}'"))?);
-            }
-            "--obfuscate" => {
-                let v = next_val(&mut i, flag)?;
-                out.obfuscate = Some(parse_bool(&v)?);
-            }
-            "--keepalive" => {
-                let v = next_val(&mut i, flag)?;
-                out.keepalive_secs = Some(
-                    v.parse()
-                        .map_err(|_| format!("invalid --keepalive '{v}'"))?,
-                );
-            }
-            "--shell" => out.shell = Some(next_val(&mut i, flag)?),
-            "--audit-log" => out.audit_log = Some(next_val(&mut i, flag)?),
-            "--debug" | "-d" => out.debug = true,
-            "--service-run" => out.service_run = true,
-            "--service-name" | "--name" => svc_name = next_val(&mut i, flag)?,
-            "--help" | "-h" => {
-                print_usage();
-                std::process::exit(0);
-            }
-            other => return Err(format!("unknown option '{other}'")),
-        }
-        i += 1;
-    }
-    Ok((out, svc_name))
-}
-
-fn run_agent_with_stop(
-    cfg: AgentConfig,
-    service_name: String,
-    stop: Arc<AtomicBool>,
-) -> Result<(), String> {
-    let boot_epoch = current_boot_epoch()?;
-    if cfg.debug {
-        cfg.print_status_banner(boot_epoch);
-    }
-
-    let link = WireLink::new(
-        &cfg.psk,
-        cfg.local_id,
-        cfg.hub_id,
-        cfg.obfuscate,
-        boot_epoch,
-    )?;
-
-    let reactor_cfg = ReactorConfig {
-        hub_addr: cfg.hub_addr,
-        overlay_ip: cfg.overlay_ip,
-        overlay_prefix: cfg.overlay_prefix,
-        listen_port: cfg.listen_port,
-        mtu: cfg.mtu,
-        keepalive_secs: cfg.keepalive_secs,
-        debug: cfg.debug,
-    };
-
-    let stats = Arc::new(NetStats::default());
-    let ctx = SessionContext {
-        auth_key: cfg.auth_key,
-        shell: cfg.shell.clone(),
-        overlay_ip: cfg.overlay_ip,
-        listen_port: cfg.listen_port,
-        service_name,
-        start_time: Instant::now(),
-        stats: Arc::clone(&stats),
-        audit: AuditLogger::new(cfg.audit_log.clone()),
-        debug: cfg.debug,
-    };
-
-    run_tunnel_reactor(reactor_cfg, link, stop, stats, move |stream| {
-        let ctx_c = ctx.clone();
-        thread::spawn(move || {
-            handle_channel_session(stream, ctx_c);
-        });
-    })
-    .map_err(|e| format!("tunnel reactor error: {e}"))
-}
-
-fn cmd_agent(args: &[String]) -> Result<(), String> {
-    let (agent_args, svc_name) = parse_agent_flags(args)?;
-    let is_service = agent_args.service_run;
-    let cfg = AgentConfig::resolve(agent_args, !is_service)?;
-
-    if is_service {
-        let svc_for_run = svc_name.clone();
-        run_under_service_manager(&svc_name, move |stop| {
-            run_agent_with_stop(cfg, svc_for_run, stop)
-        })
-    } else {
-        let stop = Arc::new(AtomicBool::new(false));
-        run_agent_with_stop(cfg, svc_name, stop)
-    }
-}
-
 fn cmd_service(args: &[String]) -> Result<(), String> {
     let sub = args
         .first()
         .map(|s| s.as_str())
         .ok_or_else(|| "missing service subcommand (install|uninstall|start|stop|status)".to_string())?;
     let rest = &args[1..];
+    #[cfg(target_os = "linux")]
+    let user = rest.iter().any(|arg| arg == "--user");
+    #[cfg(target_os = "linux")]
+    let filtered: Vec<_> = rest.iter().filter(|s| *s != "--user").cloned().collect();
+    #[cfg(target_os = "linux")]
+    let rest = filtered.as_slice();
+    let execute = |action| {
+        #[cfg(target_os = "linux")]
+        if user { return subtty::linux_service::execute(action); }
+        execute_service_action(action)
+    };
 
     match sub {
         "install" => {
             let (mut agent_args, svc_name) = parse_agent_flags(rest)?;
             let save_path = agent_args.config_path.take().map(PathBuf::from);
+            #[cfg(target_os = "linux")]
+            if user {
+                if let Some(path) = save_path.as_ref().filter(|p| p.is_file()) {
+                    agent_args.config_path = Some(path.to_string_lossy().into_owned());
+                }
+            }
             let cfg = AgentConfig::resolve(agent_args, true)?;
-            execute_service_action(ServiceAction::Install {
+            execute(ServiceAction::Install {
                 name: svc_name,
                 config_path: save_path,
                 agent_cfg: Box::new(cfg),
@@ -281,7 +158,7 @@ fn cmd_service(args: &[String]) -> Result<(), String> {
                 "status" => ServiceAction::Status { name },
                 _ => unreachable!(),
             };
-            execute_service_action(action)
+            execute(action)
         }
         other => Err(format!(
             "unknown service subcommand '{other}' (expected install|uninstall|start|stop|status)"
@@ -791,6 +668,23 @@ fn cmd_screen(args: &[String], global_host: Option<String>) -> Result<i32, Strin
             "missing screen op (shot|windows|focus|ui|click|move|drag|scroll|type|key)".to_string()
         })?;
     let rest = &args[1..];
+
+    #[cfg(target_os = "macos")]
+    if op == "recovery" {
+        if global_host.is_some() || !(rest.is_empty() || rest == ["--json"]) {
+            return Err("local only: subtty screen recovery [--json]".into());
+        }
+        println!("{}", subtty::screen::mac_service::recovery());
+        return Ok(0);
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if op == "permissions" {
+        if global_host.is_some() || !(rest.is_empty() || rest == ["--json"]) {
+            return Err("local only: subtty screen permissions [--json]".into());
+        }
+        println!("{}", subtty::screen::permissions());
+        return Ok(0);
+    }
 
     let mut pos: Vec<String> = Vec::new();
     let mut host_alias = global_host;
@@ -1510,6 +1404,7 @@ fn cmd_desktop(args: &[String], global_host: Option<String>) -> Result<i32, Stri
     let mut token_opt: Option<String> = None;
     let mut timeout_secs: Option<u64> = None;
     let mut open_browser = true;
+    let mut mac_login = false;
     let mut debug = false;
 
     let mut i = 0;
@@ -1557,6 +1452,7 @@ fn cmd_desktop(args: &[String], global_host: Option<String>) -> Result<i32, Stri
                 timeout_secs = Some(v.parse().map_err(|_| format!("invalid --timeout '{v}'"))?);
             }
             "--no-open" => open_browser = false,
+            "--mac-login" => mac_login = true,
             "--debug" | "-d" => debug = true,
             other if target_opt.is_none() && !other.starts_with('-') => {
                 target_opt = Some(other.to_string());
@@ -1567,7 +1463,11 @@ fn cmd_desktop(args: &[String], global_host: Option<String>) -> Result<i32, Stri
     }
 
     let (target, auth_key) = resolve_client_endpoint(host_alias, target_opt, psk_opt, token_opt)?;
-    run_desktop_viewer(&target, auth_key, &listen_addr, timeout_secs, open_browser, debug)?;
+    if mac_login {
+        subtty::desktop::run_with_mac_login(&target, auth_key, &listen_addr, timeout_secs, open_browser, debug)?;
+    } else {
+        run_desktop_viewer(&target, auth_key, &listen_addr, timeout_secs, open_browser, debug)?;
+    }
     Ok(0)
 }
 
@@ -1671,6 +1571,12 @@ fn main() -> ExitCode {
     }
 
     let res: Result<i32, String> = match args[0].as_str() {
+        #[cfg(target_os = "macos")]
+        "mac-helper" if args.len() == 2 => subtty::screen::mac_service::serve(std::path::Path::new(&args[1]))
+            .map(|_| 0).map_err(|e| e.to_string()),
+        #[cfg(target_os = "macos")]
+        "mac-broker" if args.len() == 3 => subtty::screen::mac_service::configure(std::path::Path::new(&args[1]))
+            .and_then(|_| cmd_agent(&["--service-run".into(),"--config".into(),args[2].clone()])).map(|_|0),
         "agent" => cmd_agent(&args[1..]).map(|()| 0),
         "join" => subtty::join::run_join_cli(&args[1..]).map(|()| 0),
         "service" => cmd_service(&args[1..]).map(|()| 0),

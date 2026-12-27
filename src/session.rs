@@ -92,6 +92,27 @@ pub fn handle_channel_session(mut stream: ChannelStream, ctx: SessionContext) {
         return;
     }
 
+    #[cfg(all(feature = "desktop", target_os = "macos"))]
+    if crate::screen::mac_service::active()
+        && !crate::screen::mac_service::allowed(req.mode, &req.command)
+    {
+        ctx.audit.log(&peer, "desktop_broker", "unsupported session", false);
+        let _ = write_frame(&mut stream, &Frame::AuthErr("desktop-only service".into()));
+        return;
+    }
+
+    #[cfg(not(feature = "desktop"))]
+    if matches!(req.mode, SessionMode::Screen) {
+        ctx.audit.log(&peer, "screen", "headless agent", false);
+        let _ = write_frame(&mut stream, &Frame::AuthErr("desktop unavailable on headless agent".into()));
+        return;
+    }
+
+    #[cfg(not(feature = "desktop"))]
+    {
+        let file = matches!(req.mode, SessionMode::FileGet | SessionMode::FilePut | SessionMode::DirPut | SessionMode::DirGet);
+        stream.mode.store(if file { 2 } else { 1 }, std::sync::atomic::Ordering::Release);
+    }
     if let Err(e) = write_frame(&mut stream, &Frame::AuthOk) {
         if debug {
             eprintln!("[DEBUG] [{peer}] failed to send AUTH_OK: {e}");
@@ -121,6 +142,7 @@ pub fn handle_channel_session(mut stream: ChannelStream, ctx: SessionContext) {
             return;
         }
         SessionMode::Screen => {
+            #[cfg(feature = "desktop")]
             handle_screen_session(&mut stream, &peer, &ctx.audit, debug);
             return;
         }
@@ -522,6 +544,7 @@ fn handle_file_get(stream: &mut ChannelStream, remote_path: &str, peer: &str, de
     true
 }
 
+#[cfg(feature = "desktop")]
 fn audit_screen_op(req: &crate::screen::ScreenRequest) -> (&'static str, String) {
     use crate::screen::ScreenRequest;
     match req {
@@ -558,6 +581,7 @@ fn audit_screen_op(req: &crate::screen::ScreenRequest) -> (&'static str, String)
     }
 }
 
+#[cfg(feature = "desktop")]
 fn handle_screen_session(
     stream: &mut ChannelStream,
     peer: &str,
@@ -594,16 +618,24 @@ fn handle_screen_session(
         None
     };
 
+    #[cfg(target_os="linux")]
+    let _input_scope=crate::screen::linux_input::Scope::start();
+    #[cfg(target_os="linux")]
+    let mut last_tx: Option<(u64, std::time::Instant, std::sync::mpsc::Receiver<std::time::Instant>)> = None;
     loop {
         match read_frame(stream) {
             Ok(frame @ Frame::ScreenReq(_)) => {
                 let Frame::ScreenReq(ref json) = frame else {
                     unreachable!()
                 };
+                #[cfg(target_os="linux")]
+                let dispatched=std::time::Instant::now();
                 let parsed_req = serde_json::from_str::<ScreenRequest>(json);
                 if let Ok(req @ ScreenRequest::Stream(opts)) = &parsed_req {
                     let (op, detail) = audit_screen_op(req);
                     stream.set_interactive(true);
+                    #[cfg(target_os="linux")]
+                    stream.input_lane(false);
                     let pace=crate::screen::pace::Pace::register();
                     crate::screen::latest::relay(stream, opts.fps, &pace, |publish| {
                         let mut first = true;
@@ -614,6 +646,11 @@ fn handle_screen_session(
                             }
                             publish(reply)
                         };
+                        #[cfg(target_os = "macos")]
+                        if crate::screen::mac_service::active() {
+                            crate::screen::mac_service::exchange(&frame, Some(&pace), &mut emit);
+                            return;
+                        }
                         #[cfg(windows)]
                         if let Some(h) = helper.as_mut() {
                             match h.exchange(&frame) {
@@ -637,6 +674,25 @@ fn handle_screen_session(
                     | ScreenRequest::Drag { .. } | ScreenRequest::Scroll { .. } | ScreenRequest::Type { .. }
                     | ScreenRequest::Key { .. } | ScreenRequest::Focus { .. }));
                 stream.set_interactive(input);
+                #[cfg(target_os="linux")]
+                stream.input_lane(input);
+                #[cfg(target_os = "macos")]
+                if crate::screen::mac_service::active() {
+                    let mut sent = false;
+                    crate::screen::mac_service::exchange(&frame, None, |reply| {
+                        let ok = matches!(&reply, Frame::ScreenFrame { .. })
+                            || matches!(&reply, Frame::ScreenResp(r) if serde_json::from_str::<ScreenResponse>(r).is_ok_and(|s|s.ok));
+                        if let Ok(req) = &parsed_req {
+                            let (op, detail) = audit_screen_op(req);
+                            audit.log(peer, op, &detail, ok);
+                        }
+                        write_frame(stream, &reply)?;
+                        sent = true;
+                        Ok(())
+                    });
+                    if !sent { break; }
+                    continue;
+                }
                 #[cfg(windows)]
                 if let Some(ref mut h) = helper {
                     let audit_meta = parsed_req.as_ref().ok().map(audit_screen_op);
@@ -690,7 +746,28 @@ fn handle_screen_session(
                 };
                 let (audit_op, audit_detail) = audit_screen_op(&req);
 
-                match handle_request(req) {
+                #[cfg(target_os="linux")]
+                let routing=std::time::Instant::now();
+                #[cfg(target_os="linux")]
+                let _input_cpu = input.then(|| {
+                    crate::screen::linux_input::begin(json);
+                    if crate::screen::pace::inherit_input_cpu() {
+                        // Avoid two affinity migrations per input. Never widen
+                        // the thread's inherited CPU set or alter its priority.
+                        crate::screen::linux_input::inherited_cpu();
+                        None
+                    } else {
+                        crate::screen::linux_schedule::enter(crate::screen::linux_schedule::Role::Input)
+                    }
+                });
+                #[cfg(target_os="linux")]
+                let execution=std::time::Instant::now();
+                let result=handle_request(req);
+                #[cfg(target_os="linux")]
+                let done=std::time::Instant::now();
+                #[cfg(target_os="linux")]
+                let trace=input.then(||crate::screen::linux_input::finish(matches!(&result,Ok(Err(r)) if r.ok),stream.received_at().elapsed()));
+                match result {
                     Ok(Ok(ShotResult::Unchanged { hash })) => {
                         audit.log(peer, audit_op, &audit_detail, true);
                         let resp = ScreenResponse::unchanged(hash);
@@ -727,8 +804,40 @@ fn handle_screen_session(
                     }
                     Ok(Err(resp)) => {
                         let mut resp_json = serde_json::to_string(&resp).unwrap();
+                        #[cfg(target_os="linux")]
+                        let notify=std::time::Instant::now();
                         if input && resp.ok { tag_screen_input(&mut resp_json); }
+                        #[cfg(target_os="linux")]
+                        let auditing=std::time::Instant::now();
                         audit.log(peer, audit_op, &audit_detail, resp.ok);
+                        #[cfg(target_os="linux")]
+                        if let Some(mut t)=trace {
+                            let mut ack:serde_json::Value=serde_json::from_str(&resp_json).unwrap();
+                            let id=ack["input_generation"].as_u64().unwrap_or_default();
+                            let us=|d:std::time::Duration|d.as_micros() as u64;
+                            t["route_us"]=us(routing.duration_since(dispatched)).into();
+                            t["affinity_setup_us"]=us(execution.duration_since(routing)).into();
+                            t["notify_us"]=us(auditing.duration_since(notify)).into();
+                            t["audit_us"]=us(auditing.elapsed()).into();
+                            t["queue_us"]=us(dispatched.saturating_duration_since(stream.received_at())).into();
+                            t["dispatch_us"]=us(execution.duration_since(dispatched)).into();
+                            t["execute_us"]=us(done.duration_since(execution)).into();
+                            t["reply_us"]=us(done.elapsed()).into();
+                            t["agent_us"]=us(stream.received_at().elapsed()).into();
+                            if let Some((previous,at,rx))=last_tx.take(){
+                                if let Ok(end)=rx.try_recv(){
+                                    t["previous_generation"]=previous.into();
+                                    t["previous_tcp_us"]=us(end.saturating_duration_since(at)).into();
+                                }
+                            }
+                            ack["input_timing"]=t;
+                            let mut wire=Vec::new();
+                            if write_frame(&mut wire,&Frame::ScreenResp(ack.to_string())).is_err(){break}
+                            let at=std::time::Instant::now();
+                            let Ok(rx)=stream.queue_screen(wire) else {break};
+                            last_tx=Some((id,at,rx));
+                            continue;
+                        }
                         if write_frame(stream, &Frame::ScreenResp(resp_json)).is_err() {
                             break;
                         }
@@ -758,7 +867,8 @@ fn handle_screen_session(
 }
 
 // Additive metadata keeps older screen clients and helpers compatible.
-fn tag_screen_input(json: &mut String) {
+#[cfg(feature = "desktop")]
+pub(crate) fn tag_screen_input(json: &mut String) {
     let generation = crate::screen::pace::input_applied();
     if let Ok(mut value) = serde_json::from_str::<serde_json::Map<String,serde_json::Value>>(json) {
         value.insert("input_generation".into(), generation.into());

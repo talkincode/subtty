@@ -41,7 +41,7 @@
     </select>
   </label>
   <label title="Prefer Windows Desktop Duplication, with automatic GDI fallback"><input id="dxgi" type="checkbox" checked> DXGI</label>
-  <label title="Use Intel Quick Sync for motion with Adaptive and DXGI"><input id="h264" type="checkbox" checked> H.264</label>
+  <label title="Use VA-API or x264 on Linux, VideoToolbox on macOS or Quick Sync on Windows for motion"><input id="h264" type="checkbox" checked> H.264</label>
   <label title="Use motion compression and restore the selected quality after 300 ms"><input id="adaptive" type="checkbox" checked> Adaptive</label>
   <label>FPS
     <select id="fps">
@@ -61,13 +61,43 @@
   <input id="textBox" type="text" placeholder="Type/paste UTF-8 text..." style="width:165px">
   <button onclick="sendTextBox()">Send Text</button>
 </header>
+<div id="macNotice" role="alert" hidden style="background:#70251f;color:white;padding:6px 12px"></div>
+<div id="macLoginPanel" role="status" hidden style="background:#233e55;padding:12px">
+  <!--APPLE_LOGIN-->
+  <span id="loginMessage"></span>
+</div>
 <div id="stage">
   <canvas id="screen" tabindex="0"></canvas>
 </div>
 <script>
 const canvas = document.getElementById('screen');
+const loginPanel = document.getElementById('macLoginPanel');
+const appleLogin = document.getElementById('appleLogin');
+let x11Stream = false;
+function clearDesktop() {
+  dragging = false;
+  dragStart = null;
+  inputTimes.clear();
+  feedbackFrames.clear();
+  feedbackSample=latestPresentation=null;
+  latencyTrace.length = 0;
+  painted.clear();
+  textBox.value = "";
+  canvas.width = 0;
+  canvas.hidden = true;
+  macNotice.hidden = true;
+  infoEl.textContent = infoEl.title = '';
+}
+function waitForMac() {
+  clearDesktop();
+  loginPanel.hidden = false;
+  document.getElementById('loginMessage').textContent = appleLogin
+    ? 'Sign in to the configured Mac account in the system app. This tab retries automatically.'
+    : 'Waiting for the Mac desktop. Use Apple Screen Sharing or restart the viewer with --mac-login.';
+}
 const ctx = canvas.getContext('2d');
 const statusEl = document.getElementById('status');
+const macNotice = document.getElementById('macNotice');
 const infoEl = document.getElementById('info');
 const scaleEl = document.getElementById('scale');
 const qualityEl = document.getElementById('quality');
@@ -88,29 +118,82 @@ function mapCoords(e) {
 
 // Responses and pictures travel on separate connections and can arrive in either order.
 const inputTimes = new Map(), painted = new Map();
+// Bounded, viewer-local timing data only. ACKs refer to older frame IDs.
+const latencyTrace = [];
+function recordLatency(id, stage, us, budget, generation) {
+  if (!Number.isFinite(us) || us < budget) return;
+  const detail = Object.freeze({id, stage, us: Math.round(us), budget, generation});
+  if (latencyTrace.length >= 64) latencyTrace.shift();
+  latencyTrace.push(detail);
+  canvas.dispatchEvent(new CustomEvent('subtty-latency', {detail}));
+}
+function traceLinux(meta, decode) {
+  const t=meta.timing_us, net=meta.transport, id=net?.id;
+  const budget=Math.max(10000, meta.period_us || 33333);
+  for (const [stage,us] of [['capture',t.capture],['capture_wait',t.capture_wait],
+      ['scale',t.scale],['encode',t.encode],['write',t.write],['output',t.output],
+      ['pipeline',meta.linux.pipeline_us],['send_wait',net?.wait_us],['read',net?.read_us],['decode',decode]]) {
+    recordLatency(id,stage,us,budget,meta.input_generation);
+  }
+  for(const ack of net?.acks || []) {
+    for(const stage of ['pack_us','submit_us','tcp_us','ack_us']) {
+      recordLatency(ack.id,stage,ack[stage],stage==='ack_us'?100000:budget,ack.generation);
+    }
+  }
+}
 function pairInput(id, time, response) {
   if (!Number.isSafeInteger(id) || !id) return;
   const store=response?inputTimes:painted, other=response?painted:inputTimes;
   if(other.has(id)) {
     const elapsed=response?other.get(id)-time:time-other.get(id);
     other.delete(id);
+    const viewer=feedbackFrames.get(id);
+    feedbackFrames.delete(id);
+    if(x11Stream && viewer && elapsed>=1 && elapsed<2000 && !document.hidden)
+      feedbackSample=[viewer,id,Math.round(elapsed*1000)];
+    if(x11Stream) recordLatency(null,'input_to_frame',elapsed*1000,100000,id);
     if(elapsed>=0 && elapsed<2000) canvas.dispatchEvent(new CustomEvent('subtty-input-frame',{detail:{generation:id,elapsed}}));
   } else {
     store.set(id,time);
     if(store.size>64) store.delete(store.keys().next().value);
   }
 }
+let latestInputTiming;
+const feedbackFrames=new Map();
+let feedbackSample,latestPresentation;
 async function postInput(obj) {
+  if (!loginPanel.hidden || !canvas.width) return;
   try {
     const started=performance.now();
+    if(x11Stream && feedbackSample) {
+      obj={...obj,x11_feedback:feedbackSample};
+      feedbackSample=null;
+    }
     const reply=await fetch('/input', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(obj)
     });
     if(reply.ok) {
+      const headersAt=performance.now();
       const ack=await reply.json();
-      if(ack.ok) pairInput(ack.input_generation,started,true);
+      const parsedAt=performance.now();
+      if(ack.mac_login) { waitForMac(); return; }
+      if(ack.ok) {
+        if (x11Stream) recordLatency(null,'input_ack',(performance.now()-started)*1000,100000,ack.input_generation);
+        if (ack.input_timing) {
+          latestInputTiming={...ack.input_timing,generation:ack.input_generation,
+            browser_headers_us:Math.round((headersAt-started)*1000),
+            browser_body_us:Math.round((parsedAt-headersAt)*1000),
+            browser_us:Math.round((parsedAt-started)*1000)};
+          canvas.dispatchEvent(new CustomEvent('subtty-input-timing',{detail:latestInputTiming}));
+        }
+        pairInput(ack.input_generation,started,true);
+        if(!macNotice.hidden) macNotice.hidden = true;
+      } else if(typeof ack.error === 'string' && /^(macOS |X11 |Linux )/.test(ack.error)) {
+        macNotice.textContent = ack.error;
+        macNotice.hidden = false;
+      }
     }
   } catch (err) {
     statusEl.textContent = 'input error';
@@ -242,6 +325,7 @@ async function draw(blob, width, height, win, mode, signal, meta, video, previou
   const decodeStart = performance.now();
   const avc = meta?.codec === 'h264';
   const bmp = avc ? await video.frame(blob,meta,previous) : await createImageBitmap(blob);
+  const decoded=performance.now();
   const imageW = avc ? bmp.displayWidth : bmp.width;
   const imageH = avc ? bmp.displayHeight : bmp.height;
   const payloadBytes = avc ? blob.byteLength : blob.size;
@@ -250,15 +334,50 @@ async function draw(blob, width, height, win, mode, signal, meta, video, previou
     const patch = meta?.tiles;
     if (meta?.timing_us) {
       const t = meta.timing_us, net = meta.transport;
-      const decode = Math.round((performance.now() - decodeStart) * 1000);
+      const decode = Math.round((decoded - decodeStart) * 1000);
       const ms = us => (us / 1000).toFixed(1);
       const lines = [
         `Capture ${ms(t.capture)} ms · Detect ${ms(t.detect)} ms · Scale ${ms(t.scale)} ms · Encode ${ms(t.encode)} ms`,
         `Decode ${ms(decode)} ms · Skipped ${meta.skipped || 0}`
       ];
-      if (meta.encoder) lines.push(avc ? 'Intel Quick Sync · ' + meta.bitrate / 1000000 + ' Mbps target' : 'JPEG ' + meta.encoder);
+      if (meta.encoder) lines.push(avc ? (meta.linux ? meta.encoder+' · ' : meta.cv_pixel_buffer ? 'VideoToolbox · CVPixelBuffer · ' : 'Intel Quick Sync · ') + meta.bitrate / 1000000 + ' Mbps target' : 'JPEG ' + meta.encoder);
+      if (meta.linux) {
+        if(latestPresentation) lines.push('Draw '+ms(latestPresentation.draw_us)+' ms · Next animation frame '+ms(latestPresentation.raf_us)+' ms');
+        if(meta.linux.local_input && meta.linux.local_feedback_us) lines.push('Local response '+ms(meta.linux.local_feedback_us)+' ms');
+        else if(meta.linux.feedback_p95_us) lines.push('Input to canvas P95 '+ms(meta.linux.feedback_p95_us)+' ms');
+        if (meta.linux.pipeline_us != null) {
+          traceLinux(meta,decode);
+          if(meta.linux.rescue_count!=null) {
+            const l=meta.linux;
+            lines.push((l.local_input?'Local':l.schedule.phase)+' · Windows '+l.schedule.windows+' · Rollbacks '+l.schedule.rollbacks+' · Recovery windows '+l.rescue_count);
+          }
+          if (latestInputTiming) {
+            const i=latestInputTiming;
+            lines.push('Input ACK '+ms(i.browser_us)+' ms · Remote '+ms(i.remote_us)+' ms · Queue '+ms(i.queue_us)+' ms');
+            if(i.fence_us!=null) lines.push('Input issue '+ms(i.issue_us)+' ms · Connection check '+ms(i.validate_us)+' ms · X11 fence '+ms(i.fence_us)+' ms');
+            if(i.runqueue_us!=null) lines.push('Input CPU '+ms(i.cpu_us)+' ms · Runnable wait '+ms(i.runqueue_us)+' ms · Residual '+ms(i.other_wait_us)+' ms');
+            lines.push('Session '+ms(i.session_us)+' ms · X11 '+(i.reused?'reuse ':'open ')+ms(i.connect_us)+' ms · Sync '+ms(i.sync_us)+' ms');
+          }
+          lines.push(`Pipeline ${ms(meta.linux.pipeline_us)} ms · Work estimate ${ms(meta.linux.work_us)} ms · Priority drops ${meta.linux.priority_drops}`);
+          const last=latencyTrace.at(-1);
+          if(last) lines.push(`Recent timing alerts ${latencyTrace.length} · ${last.stage} ${ms(last.us)} ms · ${last.id==null?'input '+last.generation:'frame '+last.id}`);
+        }
+        lines.push(`Capture queue ${ms(t.capture_wait || 0)} ms · Replaced ${meta.refresh_skips || 0}`);
+        if (avc) lines.push(`Encoder input ${ms(t.write)} ms · Output wait ${ms(t.output)} ms`);
+        if (avc && meta.linux.x264_threads != null) {
+          const l = meta.linux;
+          if (l.x264_threads) lines.push('x264 threads ' + l.x264_threads + ' · Backend switches ' + l.backend_switches);
+          if (l.cpu_pressure_pct != null) lines.push('CPU stall '+l.cpu_pressure_pct+'%'+(l.cpu_busy?' · under pressure':''));
+          if (l.trial_verified) lines.push('FFmpeg trial verified');
+          if (l.pipeline_p95_us) lines.push('Pipeline P95 ' + ms(l.pipeline_p95_us) + ' ms · Encode P95 ' + ms(l.encoder_p95_us) + ' ms');
+          if (l.tail_period_us) lines.push('Adaptive limit ' + (1000000 / l.tail_period_us).toFixed(1) + ' fps');
+        }
+        if (meta.linux.avc_failed) lines.push('Video unavailable · JPEG fallback');
+        else if (meta.linux.va_failed) lines.push('VA-API unavailable · software fallback');
+      }
       if (avc && meta.pipeline_depth) lines.push((meta.gpu_input ? 'D3D11 NV12' : 'CPU NV12') + ' · Submit ' + ms(meta.submit_us) + ' ms · Pending ' + meta.pipeline_depth);
-      if (meta.qsv_failed) lines.push('Hardware encoder unavailable · JPEG fallback');
+      if (meta.sck) lines.push('ScreenCaptureKit · ' + meta.sck.dirty + ' dirty rects');
+      if (meta.qsv_failed || meta.vt_failed) lines.push('Hardware encoder unavailable · JPEG fallback');
       if (net?.byte_limit) lines.push('In flight ' + net.flight_bytes + ' / ' + net.byte_limit + ' B · Payload ' + ((net.payload_bps ?? net.jpeg_bps) / 1048576).toFixed(2) + ' MiB/s');
       if (meta.dxgi?.skipped_bgra) lines.push('GPU motion sample 160×90 · BGRA readback skipped');
       if (meta.dxgi?.reused) lines.push('NV12 texture reused');
@@ -270,14 +389,16 @@ async function draw(blob, width, height, win, mode, signal, meta, video, previou
         lines.push(`Frame ${net.id} · Wait ${ms(net.wait_us)} ms · Receive ${ms(net.read_us)} ms`);
         lines.push(`In flight ${net.in_flight} · Window ${net.window} · Target ${ms(meta.period_us)} ms` + (net.priority ? ' · Input refresh' : ''));
         const ack = net.acks.at(-1);
+        if (ack?.pack_us != null) lines.push(`Frame ${ack.id} · Pack ${ms(ack.pack_us)} ms · Submit ${ms(ack.submit_us)} ms`);
         if (ack) lines.push(`Frame ${ack.id} · TCP enqueue ${ms(ack.tcp_us)} ms · Viewer ACK ${ms(ack.ack_us)} ms`);
       }
       statusEl.title = lines.join('\n');
       canvas.dispatchEvent(new CustomEvent('subtty-frame', {detail: {
-        ...t, refreshSkips:meta.refresh_skips, inputGeneration:meta.input_generation, inputChangeUs:meta.input_change_us, payloadBytes, codec: meta.codec, key: meta.key, bitrate: meta.bitrate, qsvFailed:meta.qsv_failed, gpuInput:meta.gpu_input, gpuFailed:meta.gpu_failed, pipelineDepth:meta.pipeline_depth, submitUs:meta.submit_us, encoder: meta.encoder, dxgi: meta.dxgi, tiles: patch, decode, transport: net, staleInput: meta.stale_input, period: meta.period_us, intervalUs: meta.interval_us, bufferSlot: meta.buffer_slot,
+        ...t, linux:meta.linux, sck:meta.sck, cvPixelBuffer:meta.cv_pixel_buffer, vtFailed:meta.vt_failed, refreshSkips:meta.refresh_skips, inputGeneration:meta.input_generation, inputChangeUs:meta.input_change_us, payloadBytes, codec: meta.codec, key: meta.key, bitrate: meta.bitrate, qsvFailed:meta.qsv_failed, gpuInput:meta.gpu_input, gpuFailed:meta.gpu_failed, pipelineDepth:meta.pipeline_depth, submitUs:meta.submit_us, encoder: meta.encoder, dxgi: meta.dxgi, tiles: patch, decode, transport: net, staleInput: meta.stale_input, period: meta.period_us, intervalUs: meta.interval_us, bufferSlot: meta.buffer_slot,
         nativeScaled: meta.native_scaled, dibFrame: meta.dib_frame, skipped: meta.skipped || 0, quality: meta.quality
       }}));
     }
+    const drawStart=performance.now();
     if (patch) {
       const {ids, cols} = patch;
       const nx = Math.ceil(spaceW / 128), count = nx * Math.ceil(spaceH / 128);
@@ -302,10 +423,30 @@ async function draw(blob, width, height, win, mode, signal, meta, video, previou
       ctx.drawImage(bmp, 0, 0);
     }
     const now = performance.now();
+    x11Stream = meta?.x11 === true;
+    if (!loginPanel.hidden || canvas.hidden) {
+      loginPanel.hidden = true;
+      canvas.hidden = false;
+    }
+    if(x11Stream && !document.hidden && typeof requestAnimationFrame==='function') {
+      // A presentation opportunity, not a scanout timestamp. Never await it.
+      requestAnimationFrame(()=>{
+        if(signal.aborted || document.hidden) return;
+        latestPresentation={id:meta.transport?.id,generation:meta.input_generation,
+          decode_us:Math.round((decoded-decodeStart)*1000),
+          draw_us:Math.round((now-drawStart)*1000),raf_us:Math.round((performance.now()-now)*1000)};
+        canvas.dispatchEvent(new CustomEvent('subtty-presentation',{detail:latestPresentation}));
+      });
+      if(meta.input_change_us!=null && ['near','stable'].includes(meta.linux?.association)){
+        feedbackFrames.set(meta.input_generation,meta.linux.viewer);
+        if(feedbackFrames.size>64) feedbackFrames.delete(feedbackFrames.keys().next().value);
+      }
+    }
     if(meta?.input_change_us!=null) pairInput(meta.input_generation,now,false);
     frames = frames.filter(t => t > now - 1000);
     frames.push(now);
-    if (meta?.dxgi) mode = 'DXGI · ' + mode;
+    if (meta?.sck) mode = 'ScreenCaptureKit · ' + mode;
+    else if (meta?.dxgi) mode = 'DXGI · ' + mode;
     else if (meta?.dib_frame) mode = 'GDI · ' + mode;
     statusText(`${mode} · ${frames.length} fps · ${Math.round(payloadBytes / 1024)} KiB`);
     infoEl.textContent = `${width}×${height}` + (win ? ' | ' + win : '');
@@ -316,6 +457,10 @@ async function draw(blob, width, height, win, mode, signal, meta, video, previou
 }
 
 async function stream(qs, signal) {
+  feedbackFrames.clear();
+  feedbackSample=latestPresentation=null;
+  inputTimes.clear();
+  painted.clear();
   qs.set('tiles', '1');
   qs.set('dxgi', dxgiEl.checked ? '1' : '0');
   const useVideo = h264El.checked && !videoFailed && dxgiEl.checked && adaptiveEl.checked && await canDecodeVideo();
@@ -326,6 +471,20 @@ async function stream(qs, signal) {
   if (res.status === 501) return poll(qs, signal);
   if (!res.ok) throw Error('stream unavailable');
   const reader = res.body.getReader();
+  // X11 sends a heartbeat every 500 ms even when the screen is still.
+  // A terminated user session may leave an open TCP connection behind.
+  let x11Deadline;
+  async function readChunk() {
+    if (!x11Stream || !canvas.width) return reader.read();
+    x11Deadline = setTimeout(() => {
+      if (!signal.aborted) {
+        clearDesktop();
+        reader.cancel().catch(() => {});
+      }
+    }, 3000);
+    try { return await reader.read(); }
+    finally { clearTimeout(x11Deadline); }
+  }
   const decoder = new TextDecoder();
   let chunk = new Uint8Array();
   // HTTP chunks can split a header or contain several complete records.
@@ -334,7 +493,7 @@ async function stream(qs, signal) {
     let pos = 0;
     while (pos < size) {
       if (!chunk.length) {
-        const { value, done } = await reader.read();
+        const { value, done } = await readChunk();
         if (done) throw Error('stream closed');
         chunk = value;
       }
@@ -353,6 +512,7 @@ async function stream(qs, signal) {
       const data = await take(len);
       if (type === 0x31) {
         const reply = JSON.parse(decoder.decode(data));
+        if (reply.mac_login) waitForMac();
         if (!reply.unchanged) throw Error(reply.error || 'capture failed');
         statusText('idle');
         continue;
@@ -370,7 +530,7 @@ async function stream(qs, signal) {
         try {
           if (!useVideo || meta.tiles) throw Error('invalid video mode');
           await draw(data.subarray(end), view.getUint16(4), view.getUint16(6), meta.active_window,
-            meta.gpu_input ? 'H.264 QSV GPU' : 'H.264 QSV', signal, meta, video, sequence);
+            meta.linux ? 'H.264 '+meta.encoder : meta.cv_pixel_buffer ? 'H.264 VideoToolbox' : meta.gpu_input ? 'H.264 QSV GPU' : 'H.264 QSV', signal, meta, video, sequence);
         } catch (err) {
           if (!signal.aborted) {videoFailed=true;h264El.checked=false;}
           throw err;
@@ -420,6 +580,7 @@ async function forceRefresh() {
       await stream(qs, signal);
     } catch (err) {
       if (signal.aborted) return;
+      if (x11Stream || /^(Linux |X11 )/.test(err.message)) clearDesktop();
       statusText(String(err.message).slice(0, 60) + ' · retrying', true);
       await new Promise(r => setTimeout(r, 1000));
     }

@@ -3,6 +3,8 @@
 use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 use serde::{Deserialize, Serialize};
 
+#[cfg(target_os = "macos")]
+pub mod mac_service;
 pub mod focus_crop;
 pub mod uia;
 
@@ -16,18 +18,32 @@ pub mod session0;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
+pub use macos::access::permissions;
+#[cfg(target_os = "macos")]
 use macos as backend;
 
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
 use linux as backend;
+#[cfg(target_os = "linux")]
+pub use linux::permissions;
+#[cfg(target_os="linux")]
+pub(crate) use linux::input as linux_input;
 
 mod stub;
 pub mod streaming;
 mod tiles;
 mod jpeg;
-#[cfg(any(windows,test))]
+#[cfg(target_os = "linux")]
+mod linux_pixels;
+#[cfg(target_os="linux")]
+mod linux_video;
+#[cfg(target_os="linux")]
+pub(crate) mod linux_schedule;
+#[cfg(target_os="linux")]
+mod linux_policy;
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 mod avc;
 #[cfg(any(windows,test))]
 mod regions;
@@ -215,6 +231,7 @@ impl ScreenResponse {
     }
 }
 
+#[cfg_attr(target_os="linux",derive(Clone))]
 pub(crate) struct RawCapture {
     pub rgb: Vec<u8>,
     pub width: u16,
@@ -428,6 +445,12 @@ fn finalize_shot(
 /// Execute a `ScreenRequest` using the active platform backend (or `stub` when `SUBTTY_SCREEN_STUB=1`).
 pub fn handle_request(req: ScreenRequest) -> Result<Result<ShotResult, ScreenResponse>, String> {
     let stub_mode = use_stub();
+    #[cfg(target_os = "macos")]
+    if !stub_mode && matches!(&req, ScreenRequest::Click { .. } | ScreenRequest::Move { .. }
+        | ScreenRequest::Drag { .. } | ScreenRequest::Scroll { .. } | ScreenRequest::Type { .. }
+        | ScreenRequest::Key { .. } | ScreenRequest::Focus { .. }) {
+        macos::access::input()?;
+    }
     match req {
         ScreenRequest::Stream(_) => Err("stream requires a dedicated session".into()),
         ScreenRequest::Shot {

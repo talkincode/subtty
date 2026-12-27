@@ -199,7 +199,10 @@ pub fn read_frame<R: Read>(r: &mut R) -> io::Result<Frame> {
     r.read_exact(&mut header)?;
     let msg_type = header[0];
     let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
-    if len > MAX_FRAME_LEN {
+    // Lite is an agent only. Its inbound frames carry commands or chunks,
+    // never the multi-megabyte desktop records used by the full client.
+    let limit = if cfg!(feature = "desktop") { MAX_FRAME_LEN } else { 256 * 1024 };
+    if len > limit {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("incoming frame too large: {len}"),

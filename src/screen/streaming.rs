@@ -86,6 +86,10 @@ impl View<'_> {
 }
 
 enum Image {
+    #[cfg(target_os = "linux")]
+    X11(Arc<RawCapture>,backend::Stats),
+    #[cfg(target_os = "macos")]
+    Apple(backend::native::Image),
     #[cfg(windows)]
     Dxgi(backend::dxgi::Image),
     #[cfg(windows)]
@@ -96,10 +100,14 @@ enum Image {
 impl Image {
     fn view(&self) -> View<'_> {
         match self {
+            #[cfg(target_os = "macos")]
+            Self::Apple(image) => image.view(),
             #[cfg(windows)]
             Self::Dib(image) => image.view(),
             #[cfg(windows)]
             Self::Dxgi(image) => image.view(),
+            #[cfg(target_os = "linux")]
+            Self::X11(raw, _) => View::from(raw.as_ref()),
             Self::Rgb(raw, w, h, scale_us) => View {
                 real_width: *w,
                 real_height: *h,
@@ -112,6 +120,10 @@ impl Image {
 
 #[derive(Default)]
 struct Source {
+    #[cfg(target_os = "linux")]
+    x11: Option<backend::Capture>,
+    #[cfg(target_os = "macos")]
+    apple: Option<backend::native::Capture>,
     #[cfg(windows)]
     dib: [backend::dib::Capture; 2],
     #[cfg(windows)]
@@ -134,11 +146,29 @@ impl Source {
             let (raw, w, h, scale_us) = backend::capture_scaled(scale)?;
             return Ok(Image::Rgb(raw, w, h, scale_us));
         }
+        #[cfg(target_os = "macos")]
+        if let Some(source) = self.apple.as_mut() {
+            backend::access::capture()?;
+            if let Some(image) = source.grab() {
+                return Ok(Image::Apple(image));
+            }
+            self.apple = None;
+        }
         #[cfg(not(windows))]
         let _ = scale;
         let raw = if stub_mode {
             stub::capture_raw()?
         } else {
+            #[cfg(target_os = "linux")]
+            {
+                let source = match &mut self.x11 {
+                    Some(source) => source,
+                    None => self.x11.insert(backend::Capture::new()?),
+                };
+                let (raw, stats) = source.grab()?;
+                return Ok(Image::X11(raw, stats));
+            }
+            #[cfg(not(target_os = "linux"))]
             backend::capture_raw()?
         };
         let (w, h) = (raw.width, raw.height);
@@ -147,6 +177,8 @@ impl Source {
 }
 
 struct Captured {
+    #[cfg(target_os="linux")]
+    second_probe: bool,
     motion_quality: u8,
     generation: u32,
     applied: Option<Instant>,
@@ -163,6 +195,8 @@ fn grab(source: &mut Source, slot: usize, scale: f32, stub_mode: bool) -> Result
     let start = Instant::now();
     let image = source.grab(scale, stub_mode, slot)?;
     Ok(Captured {
+        #[cfg(target_os="linux")]
+        second_probe:false,
         generation: 0,
         applied: None,
         period_us: 0,
@@ -176,18 +210,37 @@ fn grab(source: &mut Source, slot: usize, scale: f32, stub_mode: bool) -> Result
     })
 }
 
+#[cfg(target_os = "linux")]
+#[path = "linux_latest.rs"]
+mod linux_latest;
+#[cfg(target_os = "linux")]
+use linux_latest::channel as capture_channel;
+#[cfg(not(target_os = "linux"))]
+fn capture_channel<T>() -> (std::sync::mpsc::SyncSender<T>,std::sync::mpsc::Receiver<T>) {
+    std::sync::mpsc::sync_channel(0)
+}
+
 // A rendezvous has no backlog. Once the encoder accepts A, capture can
 // fill B. It cannot return to A until the encoder releases A and accepts B.
 fn produce(
     pace: &Pace,
     opts: &StreamOptions,
     stub_mode: bool,
+    #[cfg(not(target_os="linux"))]
     tx: std::sync::mpsc::SyncSender<Result<Captured, String>>,
+    #[cfg(target_os="linux")]
+    tx: linux_latest::Sender,
 ) {
+    #[cfg(target_os="linux")]
+    let _capture_cpu = (!stub_mode).then(|| super::linux_schedule::enter(super::linux_schedule::Role::Capture));
     let period = Duration::from_secs_f64(1.0 / opts.fps.clamp(1, 30) as f64);
     #[cfg(windows)]
     let _timer = (!stub_mode).then(super::pace::Timer::acquire);
     let mut source = Source::default();
+    #[cfg(target_os = "macos")]
+    if !stub_mode && std::env::var_os("SUBTTY_DISABLE_SCK").is_none() {
+        source.apple = backend::native::Capture::new(opts.scale);
+    }
     #[cfg(windows)]
     if opts.dxgi && !stub_mode {
         source.dxgi =
@@ -196,9 +249,27 @@ fn produce(
     let mut slot = 0;
     let mut previous = None;
     let mut seen = 0;
+    #[cfg(target_os = "linux")]
+    let mut idle = super::linux_pixels::Idle::default();
     #[cfg(windows)]
     let mut refresh_skips = 0;
     loop {
+        #[cfg(target_os = "linux")]
+        let (generation, target) = {
+            let quiet = idle.period(period);
+            let local = source.x11.is_some() && pace.local_window(seen)
+                && std::env::var_os("SUBTTY_DISABLE_LOCAL_SCHEDULE").is_none();
+            let waited = (local || quiet > period)
+                && source.x11.as_mut().is_some_and(|c| c.wait_for_change(pace, seen, local));
+            // The event wait is the local repaint clock. Do not add another
+            // full video interval to damage that has already arrived.
+            if local && waited {
+                pace.next(None, period, seen)
+            } else {
+                pace.next(previous.as_ref(), if waited { period } else { quiet }, seen)
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
         let (generation, target) = pace.next(previous.as_ref(), period, seen);
         let input = generation != seen;
         seen = generation;
@@ -208,6 +279,12 @@ fn produce(
             dup.fast = pace.fast.load(std::sync::atomic::Ordering::Relaxed);
         }
         let applied = pace.applied(generation);
+        #[cfg(target_os="linux")]
+        if let Some(capture)=source.x11.as_mut(){
+            capture.target(pace.target(generation),opts.fps<=12);
+            capture.local_feedback(pace.local_feedback(generation)
+                && std::env::var_os("SUBTTY_DISABLE_ADAPTIVE_WAKE").is_none());
+        }
         let frame = grab(&mut source, slot, opts.scale, stub_mode).map(|mut f| {
             f.interval_us = previous
                 .as_ref()
@@ -219,6 +296,11 @@ fn produce(
                 target,
                 input,
             ));
+            #[cfg(target_os = "linux")]
+            if let Image::X11(_, stats) = &f.image {
+                f.second_probe=pace.probe_capture(generation,input,f.start);
+                idle.observe(stats.damage, stats.serial, applied.is_some_and(|t| t.elapsed() < Duration::from_millis(125)));
+            }
             f.generation = generation;
             f.applied = applied;
             #[cfg(windows)]
@@ -268,6 +350,18 @@ fn produce(
 
 #[derive(Default)]
 struct Motion {
+    #[cfg(target_os="linux")]
+    linux: super::linux_video::Encoder,
+    #[cfg(target_os = "linux")]
+    scaler: super::linux_pixels::Scaler,
+    #[cfg(target_os="linux")]
+    work_us: u64,
+    #[cfg(target_os="linux")]
+    priority_drops: u64,
+    #[cfg(target_os="linux")]
+    feedback:super::pace::Snapshot,
+    #[cfg(target_os = "macos")]
+    vt: Option<backend::native::Encoder>,
     #[cfg(windows)]
     qsv: Option<backend::qsv::Encoder>,
     #[cfg(windows)]
@@ -334,6 +428,8 @@ fn encode(
     opts: &StreamOptions,
     motion: &mut Motion,
 ) -> Result<Option<Frame>, String> {
+    #[cfg(target_os="linux")]
+    let capture_wait = frame.end.elapsed().as_micros() as u64;
     let raw = frame.image.view();
     if motion.using_dxgi != raw.damage.is_some() {
         motion.previous = None;
@@ -343,11 +439,18 @@ fn encode(
         motion.using_dxgi = raw.damage.is_some();
     }
     let serial = raw.damage.map(|d| d.serial);
+    #[cfg(target_os = "linux")]
+    let serial = match &frame.image {
+        Image::X11(_, stats) => Some(stats.serial),
+        _ => serial,
+    };
     // A duplication timeout reuses the same surface. Do not rescan its
     // entire tile history while waiting for an input to become visible.
     if serial.is_some() && serial == motion.stable_serial && !motion.restore {
         return Ok(None);
     }
+    #[cfg(target_os = "linux")]
+    let contiguous = serial.is_some_and(|n| motion.stable_serial == Some(n.wrapping_sub(1)));
     motion.stable_serial = serial;
     let overlap_us = motion.previous_encode.take().map_or(0, |(a, b)| {
         frame
@@ -397,25 +500,46 @@ fn encode(
     let detect_us = detect.elapsed().as_micros() as u64;
     let native_scaled = (raw.width, raw.height) != (real_width, real_height);
     let scale_start = Instant::now();
+    #[cfg(target_os = "linux")]
+    let resized = if let Image::X11(_, stats) = &frame.image {
+        motion.scaler.update(raw.pixels, raw.width, raw.height, opts.scale, stats.serial, stats.rect)
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    let resized: Option<(&[u8], u16, u16, bool)> = None;
     let scaled;
     let (pixels, width, height, color) = if raw.bgra() {
         (raw.pixels, raw.width, raw.height, ColorType::Bgra)
     } else if native_scaled || opts.scale >= 0.99 {
         (raw.pixels, raw.width, raw.height, ColorType::Rgb)
     } else {
-        scaled = scale_rgb(raw.pixels, raw.width, raw.height, opts.scale);
-        (scaled.0.as_slice(), scaled.1, scaled.2, ColorType::Rgb)
+        if let Some((rgb, w, h, _)) = resized {
+            (rgb, w, h, ColorType::Rgb)
+        } else {
+            scaled = scale_rgb(raw.pixels, raw.width, raw.height, opts.scale);
+            (scaled.0.as_slice(), scaled.1, scaled.2, ColorType::Rgb)
+        }
     };
     let scale_us = native_scale_us + scale_start.elapsed().as_micros() as u64;
     let tile_start = Instant::now();
     let ordered = opts.tiles && !moving;
     let update = if ordered {
-        motion.history.update(
-            pixels,
-            width as usize,
-            height as usize,
-            if raw.bgra() { 4 } else { 3 },
-        )
+        #[cfg(target_os = "linux")]
+        let bounds = match &frame.image {
+            Image::X11(_, stats) if contiguous && stats.partial => stats.rect.and_then(|r| {
+                super::linux_pixels::tile_bounds(r, opts.scale, resized.is_some_and(|v| v.3))
+            }),
+            _ => None,
+        };
+        #[cfg(not(target_os = "linux"))]
+        let bounds = None;
+        let bpp = if raw.bgra() { 4 } else { 3 };
+        if bounds.is_some() {
+            motion.history.update_region(pixels, width as usize, height as usize, bpp, bounds)
+        } else {
+            motion.history.update(pixels, width as usize, height as usize, bpp)
+        }
     } else {
         motion.history.reset();
         super::tiles::Update::Full
@@ -442,6 +566,14 @@ fn encode(
     let different =
         before.is_some_and(|old| old != (hash, raw.width, raw.height)) || tiles.is_some();
     let priority = awaiting && different;
+    #[cfg(target_os="linux")]
+    let priority = match &frame.image {
+        // Keep sending motion, but do not attribute an unrelated scroll or
+        // a cursor update to a click. Bound the wait for sparse/remote UI.
+        Image::X11(_,stats) if matches!(stats.association,"ambiguous"|"cursor") =>
+            priority && frame.applied.is_some_and(|t|frame.end.duration_since(t)>=Duration::from_millis(36)),
+        _ => priority || (frame.second_probe && different && motion.generation==frame.generation)
+    };
     let input_us = frame
         .applied
         .filter(|_| priority)
@@ -507,7 +639,49 @@ fn encode(
     } else {
         None
     };
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let apple_video = if let Image::Apple(image) = &frame.image {
+        if moving && opts.h264 && opts.tiles && !motion.video_failed
+            && std::env::var_os("SUBTTY_DISABLE_VT").is_none()
+        {
+            if motion.vt.is_none() {
+                motion.vt = backend::native::Encoder::new(w, h, opts.fps);
+            }
+            let encoded = motion.vt.as_mut().and_then(|vt| vt.encode(image));
+            if encoded.is_none() {
+                motion.video_failed = true;
+            }
+            encoded
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    #[cfg(target_os = "macos")]
+    if apple_video.is_none() {
+        // A JPEG breaks the browser decoder chain. Restart with an IDR.
+        motion.vt = None;
+    }
+    #[cfg(target_os = "macos")]
+    let video = apple_video.as_ref().map(|v| v.1);
+    #[cfg(target_os="linux")]
+    let linux_packet = if let Image::X11(..) = &frame.image {
+        if moving && opts.h264 && opts.tiles && !motion.linux.failed
+            && std::env::var_os("SUBTTY_DISABLE_H264").is_none()
+        {
+            motion.linux.encode(src, w, h, opts.fps, priority && super::pace::feedback_enabled())
+        } else {
+            motion.linux.reset();
+            motion.linux.policy.idle();
+            None
+        }
+    } else { None };
+    #[cfg(target_os="linux")]
+    let linux_timing = linux_packet.as_ref().map(|p| (p.write_us,p.output_us));
+    #[cfg(target_os="linux")]
+    let video = linux_packet.as_ref().map(|p|p.bitrate);
+    #[cfg(not(any(windows, target_os = "macos",target_os="linux")))]
     let video: Option<u32> = None;
     #[cfg(windows)]
     let emergency;
@@ -527,6 +701,17 @@ fn encode(
         motion.history.seq
     });
     let (jpeg, encoder, bitrate, key) = if let Some(bps) = video {
+        #[cfg(target_os = "macos")]
+        {
+            let (bytes, _, key) = apple_video.unwrap();
+            (bytes, "videotoolbox", Some(bps), key)
+        }
+        #[cfg(target_os="linux")]
+        {
+            let packet = linux_packet.unwrap();
+            (packet.bytes,packet.encoder,Some(bps),packet.key)
+        }
+        #[cfg(not(any(target_os = "macos",target_os="linux")))]
         (Vec::new(), "intel-qsv", Some(bps), false)
     } else {
         let (data, encoder) = super::jpeg::encode(src, w, h, quality, sampling, color)?;
@@ -535,7 +720,7 @@ fn encode(
     let end = Instant::now();
     motion.previous_encode = Some((encode, end));
     let encode_us = end.duration_since(encode).as_micros() as u64;
-    let meta_json = serde_json::json!({
+    let meta = serde_json::json!({
         "input_generation": motion.generation,"input_change_us":input_us,"refresh_skips":frame.refresh_skips, "priority":priority,"period_us":frame.period_us,"interval_us":frame.interval_us,
         "buffer_slot":frame.slot, "timing_us": {"overlap":overlap_us,"capture":capture_us,"detect":detect_us,"scale":scale_us,"encode":encode_us},
         "encoder":encoder,"dxgi":raw.damage, "native_scaled":native_scaled, "dib_frame":raw.dib_frame,
@@ -543,8 +728,70 @@ fn encode(
         "active_window": raw.window.unwrap_or_else(backend::active_window),
         "codec":if is_video{"h264"}else{"jpeg"},"key":key,"bitrate":bitrate,"qsv_failed":motion.video_failed,
         "quality": (!is_video).then_some(quality), "moving": moving, "sequence":sequence, "tiles":tiles
-    })
-    .to_string();
+    });
+    #[cfg(target_os = "macos")]
+    let meta = if matches!(frame.image, Image::Apple(_)) {
+        let mut meta = meta;
+        meta["sck"] = meta["dxgi"].take();
+        meta["vt_failed"] = meta["qsv_failed"].take();
+        meta["cv_pixel_buffer"] = is_video.into();
+        meta
+    } else {
+        meta
+    };
+    #[cfg(target_os = "linux")]
+    let meta = {
+        let mut meta = meta;
+        if let Image::X11(_, stats) = &frame.image {
+            meta["x11"] = true.into();
+            meta["linux"] = serde_json::json!(stats);
+            if let (Some(dst),serde_json::Value::Object(fields))=
+                (meta["linux"].as_object_mut(),serde_json::json!(motion.feedback)){
+                dst.extend(fields);
+            }
+            meta["linux"]["second_probe"] = frame.second_probe.into();
+            meta["linux"]["work_us"] = motion.work_us.into();
+            meta["linux"]["priority_drops"] = motion.priority_drops.into();
+            meta["linux"]["input_probe"] = frame.applied.is_some_and(|t|frame.start.saturating_duration_since(t)<Duration::from_millis(125)).into();
+            meta["linux"]["pipeline_us"] = (end.duration_since(frame.start).as_micros() as u64).into();
+            if is_video {
+                let pipeline = end.duration_since(frame.start).as_micros() as u64;
+                let policy = &mut motion.linux.policy;
+                // Ignore encoder initialization and format transitions.
+                if !key {
+                    policy.sample(pipeline,encode_us,opts.fps,encoder);
+                }
+                meta["linux"]["tail_period_us"] = policy.period_us(opts.fps).into();
+                meta["linux"]["pipeline_p95_us"] = policy.pipeline_us.into();
+                meta["linux"]["encoder_p95_us"] = policy.encoder_us.into();
+                meta["linux"]["x264_threads"] = motion.linux.active_threads.into();
+                meta["linux"]["cpu_pressure_pct"] = policy.pressure.percent.into();
+                meta["linux"]["spikes"]=policy.recovery.spikes.into();
+                meta["linux"]["fast_recoveries"]=policy.recovery.fast.into();
+                meta["linux"]["recoveries"]=policy.recovery.recovered.into();
+                meta["linux"]["jitter_us"] = policy.pressure.jitter_us.into();
+                meta["linux"]["sched_burst"] = policy.pressure.burst.into();
+                meta["linux"]["steal_pct"]=policy.pressure.steal_pct.into();
+                meta["linux"]["pressure_source"]=serde_json::json!(policy.pressure_kind(opts.fps));
+                meta["linux"]["cpu_busy"] = policy.pressure.high.into();
+                meta["linux"]["trial_verified"] = policy.verified.into();
+                meta["linux"]["backend_switches"] = policy.switches.into();
+            }
+            meta["linux"]["va_failed"] = motion.linux.va_failed.into();
+            meta["linux"]["avc_failed"] = motion.linux.failed.into();
+            meta["timing_us"]["capture_wait"] = capture_wait.into();
+            meta["linux"]["partial_scale"] = resized.is_some_and(|r|r.3).into();
+            meta["linux"]["resized"] = resized.is_some().into();
+            if let Some((write,output))=linux_timing {
+                meta["linux"]["i420"] = motion.linux.planar.into();
+                meta["linux"]["convert_us"] = motion.linux.convert_us.into();
+                meta["timing_us"]["write"] = write.into();
+                meta["timing_us"]["output"] = output.into();
+            }
+        }
+        meta
+    };
+    let meta_json = meta.to_string();
     let record = Frame::ScreenFrame {
         width,
         height,
@@ -678,10 +925,12 @@ pub(crate) fn run(
 ) -> std::io::Result<()> {
     let stub_mode = use_stub();
     std::thread::scope(|scope| {
-        let (tx, rx) = std::sync::mpsc::sync_channel(0);
+        let (tx, rx) = capture_channel();
         std::thread::Builder::new()
             .name("screen-capture".into())
             .spawn_scoped(scope, || produce(&pace, &opts, stub_mode, tx))?;
+        #[cfg(target_os="linux")]
+        let _encode_cpu = (!stub_mode).then(|| super::linux_schedule::enter(super::linux_schedule::Role::Encode));
         let mut motion = Motion::default();
         let mut last = Instant::now();
         // rx drops on every return path, unblocking a waiting capture thread.
@@ -720,7 +969,35 @@ pub(crate) fn run(
             let Some(next) = next else {
                 break;
             };
+            // A pre-input raw capture can yield to one newer sample. Never
+            // discard an encoded reference or wait indefinitely for new damage.
+            #[cfg(target_os="linux")]
+            let next = if next.as_ref().is_ok_and(|f| {
+                matches!(f.image,Image::X11(..)) && motion.restore &&
+                f.generation != pace.generation() &&
+                std::env::var_os("SUBTTY_DISABLE_INPUT_PRIORITY").is_none()
+            }) {
+                let wait=if super::pace::feedback_enabled(){9}else{13};
+                match rx.recv_timeout(Duration::from_millis(wait)) {
+                    Ok(newer) => {
+                        motion.priority_drops=motion.priority_drops.saturating_add(1);
+                        newer
+                    }
+                    Err(_) => next,
+                }
+            } else {next};
+            #[cfg(target_os="linux")]
+            { (motion.work_us,motion.feedback)=pace.encoding(); }
+            #[cfg(target_os="linux")]
+            let confirmed=next.as_ref().ok().and_then(|f|match &f.image {
+                Image::X11(_,stats) if matches!(stats.association,"near"|"stable")=>Some(f.generation),
+                _=>None
+            });
             let encoded = next.and_then(|frame| encode(&frame, &opts, &mut motion));
+            #[cfg(target_os="linux")]
+            pace.encoded(motion.restore && matches!(encoded,Ok(Some(_))), motion.linux.policy.period_us(opts.fps),motion.linux.policy.pressure_kind(opts.fps),
+                confirmed.filter(|g|*g==motion.generation && matches!(encoded,Ok(Some(_)))),
+                motion.linux.policy.recovery.reset.then(|| Duration::from_micros(1_000_000/u64::from(opts.fps.clamp(1,30)))));
             pace.observe(!motion.restore, motion.generation);
             #[cfg(windows)]
             if !matches!(encoded, Ok(None)) {
@@ -953,7 +1230,7 @@ mod tests {
             h264: false,
         };
         std::thread::scope(|scope| {
-            let (tx, rx) = std::sync::mpsc::sync_channel(0);
+            let (tx, rx) = capture_channel();
             let worker = scope.spawn(|| produce(&Pace::default(), &opts, true, tx));
             for slot in [0, 1, 0, 1] {
                 let frame = rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();

@@ -21,18 +21,33 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-pub const MAX_CONCURRENT_SESSIONS: usize = 8;
-const TCP_RX_BUF: usize = 262144;
-const TCP_TX_BUF: usize = 512 * 1024;
-const TCP_RECV_SCRATCH: usize = 32768;
-const UDP_SOCK_BUF: usize = 4 * 1024 * 1024;
+// Desktop stays the default even when Cargo unifies optional features.
+#[cfg(not(feature = "desktop"))]
+#[path = "lite_network.rs"]
+mod lite_network;
+const HEADLESS: bool = !cfg!(feature = "desktop");
+pub const MAX_CONCURRENT_SESSIONS: usize = if HEADLESS { 2 } else { 8 };
+const TCP_RX_BUF: usize = if HEADLESS { 16 * 1024 } else { 256 * 1024 };
+const TCP_TX_BUF: usize = if HEADLESS { 32 * 1024 } else { 512 * 1024 };
+const UDP_SOCK_BUF: usize = if HEADLESS { 128 * 1024 } else { 4 * 1024 * 1024 };
 const UDP_SOCK_BUF_CANDIDATES: [i32; 4] = [
     UDP_SOCK_BUF as i32,
-    2 * 1024 * 1024,
-    1024 * 1024,
-    512 * 1024,
+    (UDP_SOCK_BUF / 2) as i32,
+    (UDP_SOCK_BUF / 4) as i32,
+    (UDP_SOCK_BUF / 8) as i32,
 ];
-const PACKET_POOL_LIMIT: usize = 64;
+const PACKET_POOL_LIMIT: usize = if HEADLESS { 16 } else { 64 };
+
+#[cfg(feature = "desktop")]
+use std::sync::mpsc::Sender as WorkerSender;
+#[cfg(feature = "desktop")]
+fn worker_queue<T>(_: bool) -> (WorkerSender<T>, Receiver<T>) { mpsc::channel() }
+#[cfg(not(feature = "desktop"))]
+use std::sync::mpsc::SyncSender as WorkerSender;
+#[cfg(not(feature = "desktop"))]
+fn worker_queue<T>(small: bool) -> (WorkerSender<T>, Receiver<T>) {
+    mpsc::sync_channel(if small { 1 } else { 4 })
+}
 
 /// Congestion control for every session socket. Without it `smoltcp` blasts the
 /// whole send window as one UDP burst, overflowing WAN/NAT/Hub queues and
@@ -55,7 +70,7 @@ fn tx_pace_pps() -> u64 {
 const TX_PACE_BURST: u64 = 8;
 /// Max packets buffered between `smoltcp` and the pacer; beyond this `smoltcp`
 /// keeps data in the socket instead of queueing it.
-const TX_QUEUE_CAP: usize = 64;
+const TX_QUEUE_CAP: usize = if HEADLESS { 16 } else { 64 };
 const TCP_CONGESTION: CongestionControl = CongestionControl::Reno;
 
 /// (Re-)arm a session socket for the next connection. `smoltcp` keeps the
@@ -64,8 +79,8 @@ const TCP_CONGESTION: CongestionControl = CongestionControl::Reno;
 fn arm_listener(sock: &mut TcpSocket<'_>, port: u16) -> Result<(), smoltcp::socket::tcp::ListenError> {
     if !sock.is_open() {
         sock.set_congestion_control(TCP_CONGESTION);
-        sock.set_nagle_enabled(true);
-        sock.set_ack_delay(Some(SmolDuration::from_millis(10)));
+        sock.set_nagle_enabled(!HEADLESS);
+        sock.set_ack_delay((!HEADLESS).then(|| SmolDuration::from_millis(10)));
         // Reap sessions whose peer vanished (otherwise `active_sessions` lingers).
         sock.set_keep_alive(Some(SmolDuration::from_secs(TCP_KEEPALIVE_SECS)));
         sock.set_timeout(Some(SmolDuration::from_secs(TCP_TIMEOUT_SECS)));
@@ -73,17 +88,21 @@ fn arm_listener(sock: &mut TcpSocket<'_>, port: u16) -> Result<(), smoltcp::sock
     sock.listen(port)
 }
 
-/// Best-effort tuning of `SO_RCVBUF` and `SO_SNDBUF` toward 4 MiB so high-BDP
+/// Best-effort tuning of `SO_RCVBUF` and `SO_SNDBUF` toward the profile limit so high-BDP
 /// bursts do not drop UDP packets inside the OS socket queue.
 /// Returns the kernel-reported `(SO_RCVBUF, SO_SNDBUF)` sizes in bytes when readable.
 pub fn tune_udp_socket(udp: &UdpSocket) -> (Option<usize>, Option<usize>) {
+    tune_udp_limit(udp, UDP_SOCK_BUF_CANDIDATES)
+}
+
+fn tune_udp_limit(udp: &UdpSocket, candidates: [i32; 4]) -> (Option<usize>, Option<usize>) {
     #[cfg(unix)]
     {
         use std::os::unix::io::AsRawFd;
 
         let fd = udp.as_raw_fd();
         let tune_one = |opt: libc::c_int| -> Option<usize> {
-            for &size in &UDP_SOCK_BUF_CANDIDATES {
+            for &size in &candidates {
                 let val: libc::c_int = size;
                 let rc = unsafe {
                     libc::setsockopt(
@@ -127,7 +146,7 @@ pub fn tune_udp_socket(udp: &UdpSocket) -> (Option<usize>, Option<usize>) {
 
         let sock = udp.as_raw_socket() as SOCKET;
         let tune_one = |opt: i32| -> Option<usize> {
-            for &size in &UDP_SOCK_BUF_CANDIDATES {
+            for &size in &candidates {
                 let val: i32 = size;
                 let rc = unsafe {
                     setsockopt(
@@ -180,33 +199,73 @@ pub struct NetStats {
     pub active_sessions: AtomicU64,
 }
 
+#[cfg(target_os="linux")]
+#[path = "reactor_wake.rs"]
+mod reactor_wake;
+#[cfg(target_os="linux")]
+use reactor_wake::ReactorWake;
+
+#[cfg(target_os="linux")]
+#[path="input_queue.rs"]
+mod input_queue;
+
 type Received = (Vec<u8>, Instant);
 type Outbound = (Vec<u8>, Option<Sender<Instant>>);
 
 /// A `Read + Write` stream backed by channels to the `smoltcp` reactor loop.
 pub struct ChannelStream {
+    #[cfg(not(feature = "desktop"))]
+    pub(crate) mode: Arc<std::sync::atomic::AtomicU8>,
+    #[cfg(target_os="linux")]
+    #[cfg(feature = "desktop")]
+    input: Arc<AtomicBool>,
+    #[cfg(target_os="linux")]
+    #[cfg(feature = "desktop")]
+    feedback: Arc<AtomicBool>,
+    #[cfg(feature = "desktop")]
     interactive: Arc<AtomicBool>,
     rx: Receiver<Received>,
     received_at: Instant,
-    tx: Sender<Outbound>,
+    #[cfg(target_os="linux")]
+    wake: ReactorWake,
+    tx: WorkerSender<Outbound>,
     pending: Vec<u8>,
     pos: usize,
     peer_addr: String,
 }
 
 impl ChannelStream {
+    #[cfg(target_os="linux")]
+    #[cfg(feature = "desktop")]
+    pub(crate) fn feedback_lane(&self, enabled: bool) {
+        self.feedback.store(enabled, Ordering::Release);
+    }
+    #[cfg(target_os="linux")]
+    #[cfg(feature = "desktop")]
+    pub(crate) fn input_lane(&self,enabled:bool){
+        self.input.store(enabled,Ordering::Release);
+    }
+    #[cfg(target_os="linux")]
+    #[cfg(feature = "desktop")]
+    pub(crate) fn received_at(&self)->Instant{self.received_at}
+
+    #[cfg(feature = "desktop")]
     pub(crate) fn set_interactive(&self, enabled: bool) {
         self.interactive.store(enabled, Ordering::Relaxed);
     }
 
     // A streaming viewer returns one empty Pong per record. Bound the wait even
     // if a viewer stops reading without closing the TCP connection.
+    #[cfg(feature = "desktop")]
     pub(crate) fn queue_screen(&self, bytes: Vec<u8>) -> io::Result<Receiver<Instant>> {
         let (tx, rx) = mpsc::channel();
         self.tx.send((bytes, Some(tx))).map_err(|_| io::ErrorKind::BrokenPipe)?;
+        #[cfg(target_os="linux")]
+        self.wake.notify();
         Ok(rx)
     }
 
+    #[cfg(feature = "desktop")]
     pub(crate) fn screen_ack(&mut self, block: bool) -> io::Result<Option<Instant>> {
         if !block && self.pos == self.pending.len() {
             match self.rx.try_recv() {
@@ -240,13 +299,17 @@ impl ChannelStream {
 
     pub fn try_clone_writer(&self) -> ChannelWriter {
         ChannelWriter {
+            #[cfg(target_os="linux")]
+            wake: self.wake.clone(),
             tx: self.tx.clone(),
         }
     }
 }
 
 pub struct ChannelWriter {
-    tx: Sender<Outbound>,
+    #[cfg(target_os="linux")]
+    wake: ReactorWake,
+    tx: WorkerSender<Outbound>,
 }
 
 impl Write for ChannelWriter {
@@ -254,9 +317,12 @@ impl Write for ChannelWriter {
         if buf.is_empty() {
             return Ok(0);
         }
+        let buf = if HEADLESS { &buf[..buf.len().min(8192)] } else { buf };
         self.tx
             .send((buf.to_vec(), None))
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "tcp session closed"))?;
+        #[cfg(target_os="linux")]
+        self.wake.notify();
         Ok(buf.len())
     }
 
@@ -280,6 +346,8 @@ impl Read for ChannelStream {
 
         match self.rx.recv() {
             Ok((chunk, at)) => {
+                #[cfg(all(target_os = "linux", not(feature = "desktop")))]
+                self.wake.notify();
                 self.received_at = at;
                 if chunk.is_empty() {
                     return Ok(0);
@@ -302,9 +370,12 @@ impl Write for ChannelStream {
         if buf.is_empty() {
             return Ok(0);
         }
+        let buf = if HEADLESS { &buf[..buf.len().min(8192)] } else { buf };
         self.tx
             .send((buf.to_vec(), None))
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "tcp session closed"))?;
+        #[cfg(target_os="linux")]
+        self.wake.notify();
         Ok(buf.len())
     }
 
@@ -429,10 +500,16 @@ impl Device for TunnelDevice {
 }
 
 struct SessionSlot {
+    #[cfg(not(feature = "desktop"))]
+    watch: lite_network::Watch,
+    #[cfg(target_os="linux")]
+    input: Arc<AtomicBool>,
+    #[cfg(target_os="linux")]
+    feedback: Arc<AtomicBool>,
     interactive: Arc<AtomicBool>,
     handle: SocketHandle,
     attached: bool,
-    to_worker: Option<Sender<Received>>,
+    to_worker: Option<WorkerSender<Received>>,
     from_worker: Option<Receiver<Outbound>>,
     tx_pending: VecDeque<u8>,
     tx_marks: VecDeque<(usize, Sender<Instant>)>,
@@ -476,7 +553,9 @@ where
 {
     let udp = UdpSocket::bind("0.0.0.0:0")?;
     udp.set_nonblocking(true)?;
-    let (rcvbuf, sndbuf) = tune_udp_socket(&udp);
+    let tiny = HEADLESS && std::env::var_os("SUBTTY_TINY").is_some();
+    let limits = if tiny { [32768, 16384, 8192, 4096] } else { UDP_SOCK_BUF_CANDIDATES };
+    let (rcvbuf, sndbuf) = tune_udp_limit(&udp, limits);
     if cfg.debug {
         eprintln!(
             "[DEBUG] UDP socket buffers tuned: SO_RCVBUF={:?} SO_SNDBUF={:?} (target={UDP_SOCK_BUF})",
@@ -484,6 +563,21 @@ where
         );
     }
 
+    #[cfg(not(feature = "desktop"))]
+    let mut pressure = lite_network::Pressure::default();
+    #[cfg(not(feature = "desktop"))]
+    let floor = std::env::var("SUBTTY_PRESSURE_KIB").ok()
+        .and_then(|v| v.parse::<usize>().ok()).filter(|v| (256..=1048576).contains(v))
+        .unwrap_or(if tiny { 1024 } else { 2048 });
+    #[cfg(not(feature = "desktop"))]
+    let mut pacing = lite_network::Pacer::default();
+    #[cfg(not(feature = "desktop"))]
+    let dynamic = std::env::var_os(TX_PACE_ENV).is_none();
+    let adaptive_buffers = HEADLESS && !tiny && std::env::var_os("SUBTTY_FIXED_BUFFERS").is_none();
+    #[cfg(not(feature = "desktop"))]
+    let mut burst = lite_network::Burst::default();
+    #[cfg(not(feature = "desktop"))]
+    let mut retry = lite_network::Retry::default();
     let mut device = TunnelDevice::new(cfg.mtu);
     let start = Instant::now();
     let now_smol = |s: Instant| SmolInstant::from_millis(s.elapsed().as_millis() as i64);
@@ -510,17 +604,24 @@ where
 
     let mut sockets = SocketSet::new(vec![]);
     let mut slots = Vec::with_capacity(MAX_CONCURRENT_SESSIONS);
-    for _ in 0..MAX_CONCURRENT_SESSIONS {
+    let count = if tiny { 1 } else { MAX_CONCURRENT_SESSIONS };
+    for _ in 0..count {
         let mut sock = TcpSocket::new(
-            TcpSocketBuffer::new(vec![0u8; TCP_RX_BUF]),
-            TcpSocketBuffer::new(vec![0u8; TCP_TX_BUF]),
+            TcpSocketBuffer::new(vec![0u8; if adaptive_buffers { 64 * 1024 } else { TCP_RX_BUF }]),
+            TcpSocketBuffer::new(vec![0u8; if tiny { 16384 } else { TCP_TX_BUF }]),
         );
         arm_listener(&mut sock, cfg.listen_port)
             .map_err(|e| io::Error::other(format!("smoltcp listen: {e:?}")))?;
         let handle = sockets.add(sock);
         slots.push(SessionSlot {
+            #[cfg(not(feature = "desktop"))]
+            watch: lite_network::Watch::new(),
             handle,
             attached: false,
+            #[cfg(target_os="linux")]
+            input: Arc::default(),
+            #[cfg(target_os="linux")]
+            feedback: Arc::default(),
             interactive: Arc::default(),
             to_worker: None,
             from_worker: None,
@@ -531,7 +632,10 @@ where
 
     // Send an immediate initial keepalive so the hub learns our NAT endpoint right away.
     if let Ok(ka) = link.encode_keepalive() {
-        if udp.send_to(&ka, cfg.hub_addr).is_ok() {
+        let sent = udp.send_to(&ka, cfg.hub_addr).is_ok();
+        #[cfg(not(feature = "desktop"))]
+        retry.sent(Instant::now(), sent);
+        if sent {
             stats.keepalive_tx.fetch_add(1, Ordering::Relaxed);
             stats.udp_tx.fetch_add(1, Ordering::Relaxed);
             if cfg.debug {
@@ -553,13 +657,50 @@ where
     let mut ka_interval = next_keepalive_interval(cfg.keepalive_secs, link.obfuscate);
     let mut udp_buf = [0u8; MAX_WIRE + 64];
     let mut tx_dg_buf = Vec::with_capacity(MAX_WIRE);
-    let mut tcp_rx_scratch = vec![0u8; TCP_RECV_SCRATCH];
+    #[cfg(feature = "desktop")]
+    let mut tcp_rx_scratch = vec![0u8; 32768];
 
+    #[cfg(target_os="linux")]
+    let wake = ReactorWake::new();
+    #[cfg(target_os="linux")]
+    let mut lanes=input_queue::Priority::default();
+    #[cfg(target_os="linux")]
+    let idle_poll = std::env::var_os("SUBTTY_DISABLE_IDLE_POLL").is_none();
+    #[cfg(target_os="linux")]
+    let prioritize=!HEADLESS && std::env::var_os("SUBTTY_DISABLE_INPUT_QUEUE").is_none();
+    #[cfg(target_os="linux")]
+    let mut activity = Instant::now();
+    #[cfg(target_os="linux")]
+    let adaptive=idle_poll && std::env::var_os("SUBTTY_DISABLE_ADAPTIVE_WAKE").is_none();
+    #[cfg(target_os="linux")]
+    #[cfg(feature = "desktop")]
+    let mut last_request: Option<Instant> = None;
+    #[cfg(all(target_os = "linux", not(feature = "desktop")))]
+    let last_request: Option<Instant> = None;
     while !stop.load(Ordering::Relaxed) {
         let mut did_work = false;
+        #[cfg(not(feature = "desktop"))]
+        let mut moved = 0;
 
-        // 1. Drain incoming UDP datagrams from hub
-        loop {
+        #[cfg(feature = "desktop")]
+        let low = false;
+        #[cfg(not(feature = "desktop"))]
+        let mut acknowledged = 0;
+        #[cfg(not(feature = "desktop"))]
+        let low = {
+            if pressure.sample(Instant::now(), floor) {
+                burst = lite_network::Burst::default();
+                let sizes = if pressure.low { [32768,16384,8192,4096] } else { limits };
+                tune_udp_limit(&udp, sizes);
+                device.tx_pool.clear();
+                device.rx_pool.clear();
+                eprintln!("[INFO] memory pressure low={} critical={}",pressure.low,pressure.critical);
+            }
+            pressure.low
+        };
+
+        // Limit each Lite ingress batch before handing packets to smoltcp.
+        while !HEADLESS || device.rx_queue.len() < PACKET_POOL_LIMIT {
             match udp.recv_from(&mut udp_buf) {
                 Ok((n, src)) => {
                     did_work = true;
@@ -607,12 +748,20 @@ where
 
             // Detect newly established connection
             if !slot.attached && sock.is_active() && sock.state() == TcpState::Established {
+                #[cfg(not(feature = "desktop"))]
+                {
+                    if pressure.critical || (low && stats.active_sessions.load(Ordering::Relaxed) > 0) {
+                        sock.abort();
+                        continue;
+                    }
+                    slot.watch = lite_network::Watch::new();
+                }
                 let peer = sock
                     .remote_endpoint()
                     .map(|ep| format!("{}:{}", ep.addr, ep.port))
                     .unwrap_or_else(|| "unknown".to_string());
-                let (to_worker_tx, to_worker_rx) = mpsc::channel();
-                let (from_worker_tx, from_worker_rx) = mpsc::channel();
+                let (to_worker_tx, to_worker_rx) = worker_queue(low || tiny);
+                let (from_worker_tx, from_worker_rx) = worker_queue(low || tiny);
                 slot.attached = true;
                 slot.to_worker = Some(to_worker_tx);
                 slot.from_worker = Some(from_worker_rx);
@@ -626,10 +775,23 @@ where
                 }
 
                 slot.interactive = Arc::default();
+                #[cfg(target_os="linux")]
+                {slot.input=Arc::default(); slot.feedback=Arc::default();}
                 let stream = ChannelStream {
+                    #[cfg(not(feature = "desktop"))]
+                    mode: slot.watch.mode.clone(),
+                    #[cfg(target_os="linux")]
+                    #[cfg(feature = "desktop")]
+                    input:slot.input.clone(),
+                    #[cfg(target_os="linux")]
+                    #[cfg(feature = "desktop")]
+                    feedback:slot.feedback.clone(),
+                    #[cfg(feature = "desktop")]
                     interactive: slot.interactive.clone(),
                     rx: to_worker_rx,
                     received_at: Instant::now(),
+                    #[cfg(target_os="linux")]
+                    wake: wake.clone(),
                     tx: from_worker_tx,
                     pending: Vec::new(),
                     pos: 0,
@@ -640,16 +802,58 @@ where
             }
 
             if slot.attached {
-                let interactive = slot.interactive.load(Ordering::Relaxed);
+                #[cfg(not(feature = "desktop"))]
+                {
+                    let (acked, expired) = slot.watch.poll(Instant::now(), sock.send_queue(), sock.can_recv(), low);
+                    acknowledged += acked;
+                    if expired && sock.is_active() {
+                        sock.abort();
+                        slot.to_worker = None;
+                        slot.from_worker = None;
+                        // Give smoltcp one poll to emit the reset before rearming.
+                        did_work = true;
+                        continue;
+                    }
+                }
+                let interactive = HEADLESS || slot.interactive.load(Ordering::Relaxed);
                 if sock.nagle_enabled() == interactive {
                     sock.set_nagle_enabled(!interactive);
                     sock.set_ack_delay((!interactive).then(|| SmolDuration::from_millis(10)));
                 }
                 // Socket RX -> Worker
+                // Do not block the reactor or consume data when a Lite reader
+                // falls behind. The TCP receive window supplies backpressure.
+                #[cfg(not(feature = "desktop"))]
+                if sock.can_recv() {
+                    use mpsc::TrySendError;
+                    if let Some(tx) = &slot.to_worker {
+                        let mut closed = false;
+                        let _ = sock.recv(|data| {
+                            let n = data.len().min(if low || tiny { 4096 } else { burst.read_limit() });
+                            let consumed = match tx.try_send((data[..n].to_vec(), Instant::now())) {
+                                Ok(()) => n,
+                                Err(TrySendError::Full(_)) => 0,
+                                Err(TrySendError::Disconnected(_)) => {
+                                    closed = true;
+                                    n
+                                }
+                            };
+                            moved += consumed;
+                            did_work |= consumed > 0;
+                            (consumed, ())
+                        });
+                        if closed { sock.close(); }
+                    }
+                }
+                #[cfg(feature = "desktop")]
                 if sock.can_recv() {
                     if let Ok(n) = sock.recv_slice(&mut tcp_rx_scratch) {
                         if n > 0 {
                             did_work = true;
+                            #[cfg(target_os="linux")]
+                            if adaptive && interactive && slot.input.load(Ordering::Acquire) {
+                                last_request=Some(Instant::now());
+                            }
                             if let Some(ref tx) = slot.to_worker {
                                 if tx.send((tcp_rx_scratch[..n].to_vec(), Instant::now())).is_err() {
                                     sock.close();
@@ -669,7 +873,8 @@ where
                 // Worker -> Socket TX
                 let mut worker_closed = false;
                 if let Some(ref rx) = slot.from_worker {
-                    loop {
+                    let limit = if low || tiny { 8192 } else { TCP_TX_BUF };
+                    while !HEADLESS || slot.tx_pending.len() < limit {
                         match rx.try_recv() {
                             Ok((chunk, stamp)) => {
                                 slot.tx_pending.extend(chunk);
@@ -694,6 +899,8 @@ where
                     }
                     match sock.send_slice(a) {
                         Ok(sent) if sent > 0 => {
+                            #[cfg(not(feature = "desktop"))]
+                            { moved += sent; }
                             slot.tx_pending.drain(..sent);
                             // Stamp the final byte accepted by smoltcp, not the worker send.
                             while slot.tx_marks.front().is_some_and(|(n, _)| *n <= sent) {
@@ -711,12 +918,15 @@ where
                     sock.close();
                 }
 
+                #[cfg(not(feature = "desktop"))]
+                slot.watch.sent(sock.send_queue());
                 // Cleanup closed socket & re-listen
                 if !sock.is_active() || sock.state() == TcpState::Closed {
                     slot.attached = false;
                     slot.to_worker = None;
                     slot.from_worker = None;
                     slot.tx_pending.clear();
+                    if HEADLESS { slot.tx_pending.shrink_to_fit(); }
                     slot.tx_marks.clear();
                     stats.active_sessions.fetch_sub(1, Ordering::Relaxed);
                     if cfg.debug {
@@ -740,16 +950,49 @@ where
         let now_pace = Instant::now();
         let elapsed_us = now_pace.duration_since(last_pace).as_micros() as u64;
         last_pace = now_pace;
-        pace_tokens_us = (pace_tokens_us + elapsed_us * pace_pps).min(TX_PACE_BURST * 1_000_000);
+        #[cfg(not(feature = "desktop"))]
+        let pace_pps = if dynamic {
+            let target = pacing.rate(now_pace, acknowledged, false, low);
+            if tiny { target.min(8000) } else { target }
+        } else { pace_pps };
+        let burst_limit = if HEADLESS && pace_pps > 8000 { 16 } else { TX_PACE_BURST };
+        pace_tokens_us = (pace_tokens_us + elapsed_us * pace_pps).min(burst_limit * 1_000_000);
+        #[cfg(target_os="linux")]
+        if prioritize && !device.tx_queue.is_empty(){
+            let mut peers=[([0;4],0);MAX_CONCURRENT_SESSIONS];
+            let mut frames=[([0;4],0);MAX_CONCURRENT_SESSIONS];
+            let (mut n,mut nf)=(0,0);
+            for s in &slots {
+                let input=s.input.load(Ordering::Acquire);
+                if s.attached && (input || s.feedback.load(Ordering::Acquire)){
+                    if let Some(peer)=sockets.get::<TcpSocket>(s.handle).remote_endpoint(){
+                        let IpAddress::Ipv4(ip)=peer.addr;
+                        let addr=(ip.octets(),peer.port);
+                        if input {peers[n]=addr; n+=1;} else {frames[nf]=addr; nf+=1;}
+                    }
+                }
+            }
+            lanes.split(&mut device.tx_queue,&peers[..n], &frames[..nf]);
+        }
         while pace_tokens_us >= 1_000_000 {
-            let Some(ip_pkt) = device.tx_queue.pop_front() else {
+            #[cfg(target_os="linux")]
+            let next=lanes.next(&mut device.tx_queue);
+            #[cfg(not(target_os="linux"))]
+            let next=device.tx_queue.pop_front();
+            let Some(ip_pkt) = next else {
                 break;
             };
             pace_tokens_us -= 1_000_000;
             did_work = true;
             match link.encode_data_into(&ip_pkt, &mut tx_dg_buf) {
                 Ok(()) => {
-                    if udp.send_to(&tx_dg_buf, cfg.hub_addr).is_ok() {
+                    let sent = udp.send_to(&tx_dg_buf, cfg.hub_addr).is_ok();
+                    #[cfg(not(feature = "desktop"))]
+                    {
+                        retry.sent(Instant::now(), sent);
+                        if !sent { pacing.rate(Instant::now(), 0, true, low); }
+                    }
+                    if sent {
                         stats.udp_tx.fetch_add(1, Ordering::Relaxed);
                         last_tx = Instant::now();
                     }
@@ -763,10 +1006,27 @@ where
             device.return_tx_buf(ip_pkt);
         }
 
+        #[cfg(target_os="linux")]
+        lanes.restore(&mut device.tx_queue);
+        #[cfg(not(feature = "desktop"))]
+        if adaptive_buffers && !low {
+            if let Some(bulk) = burst.observe(Instant::now(), moved) {
+                let sizes = if bulk { [524288, 262144, 131072, 65536] } else { UDP_SOCK_BUF_CANDIDATES };
+                let actual = tune_udp_limit(&udp, sizes);
+                if cfg.debug { eprintln!("[DEBUG] bulk={bulk} UDP limits {actual:?}"); }
+            }
+        }
         // 5. NAT keepalive timer
-        if last_tx.elapsed() >= ka_interval {
+        #[cfg(feature = "desktop")]
+        let retry_due = false;
+        #[cfg(not(feature = "desktop"))]
+        let retry_due = retry.due(Instant::now());
+        if retry_due || last_tx.elapsed() >= ka_interval {
             if let Ok(ka) = link.encode_keepalive() {
-                if udp.send_to(&ka, cfg.hub_addr).is_ok() {
+                let sent = udp.send_to(&ka, cfg.hub_addr).is_ok();
+                #[cfg(not(feature = "desktop"))]
+                retry.sent(Instant::now(), sent);
+                if sent {
                     stats.keepalive_tx.fetch_add(1, Ordering::Relaxed);
                     stats.udp_tx.fetch_add(1, Ordering::Relaxed);
                     if cfg.debug {
@@ -785,6 +1045,26 @@ where
             ka_interval = next_keepalive_interval(cfg.keepalive_secs, link.obfuscate);
         }
 
+        #[cfg(target_os="linux")]
+        if did_work {
+            activity = Instant::now();
+        } else if device.tx_queue.is_empty() && (adaptive || activity.elapsed() >= Duration::from_millis(if idle_poll { 5 } else { 45 }))
+            && ((HEADLESS && idle_poll) || slots.iter().any(|s| s.attached && s.interactive.load(Ordering::Relaxed)))
+        {
+            // UDP and the worker eventfd interrupt this wait. Never defer a
+            // scheduled TCP timer, a pacing backlog, or a keepalive.
+            let cap = if HEADLESS && activity.elapsed() < Duration::from_millis(25) {
+                1_000
+            } else if adaptive {
+                reactor_wake::wait_limit(activity.elapsed(), last_request.map(|t|t.elapsed()))
+            } else if idle_poll { 80_000 } else { 10_000 };
+            let timeout = iface.poll_delay(now_smol(start), &sockets)
+                .map_or(cap, |d| d.total_micros().min(cap))
+                .min(ka_interval.saturating_sub(last_tx.elapsed()).as_micros() as u64);
+            if timeout > 500 && wake.wait(&udp, Duration::from_micros(timeout)) {
+                continue;
+            }
+        }
         if !did_work {
             let sleep_dur = if stats.active_sessions.load(Ordering::Relaxed) > 0 {
                 Duration::from_micros(500)
@@ -804,6 +1084,26 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_buffer_budget() {
+        let bytes = MAX_CONCURRENT_SESSIONS * (TCP_RX_BUF + TCP_TX_BUF);
+        assert_eq!(bytes, if HEADLESS { 96 * 1024 } else { 6 * 1024 * 1024 });
+    }
+
+    #[cfg(not(feature = "desktop"))]
+    #[test]
+    fn lite_channel_backpressure_is_lossless() {
+        let (tx, rx) = worker_queue(false);
+        for n in 0..4 {
+            tx.try_send(n).unwrap();
+        }
+        assert_eq!(tx.try_send(4), Err(mpsc::TrySendError::Full(4)));
+        assert_eq!(rx.recv().unwrap(), 0);
+        tx.try_send(4).unwrap();
+        drop(tx);
+        assert_eq!(rx.into_iter().collect::<Vec<_>>(), vec![1, 2, 3, 4]);
+    }
 
     #[test]
     fn tune_udp_socket_succeeds_on_bound_socket() {

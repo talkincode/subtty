@@ -119,7 +119,39 @@ mod non_win {
     }
 
     #[cfg(target_os = "macos")]
+    fn plist_text(value: &str) -> String {
+        value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    }
+
+    #[cfg(target_os = "macos")]
+    fn validate_label(name: &str) -> Result<(), String> {
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
+            return Err("invalid LaunchAgent name (use letters, digits, dot, dash or underscore)".into());
+        }
+        Ok(())
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    #[test]
+    fn launch_agent_values() {
+        assert_eq!(plist_text("a & <b>"), "a &amp; &lt;b&gt;");
+        assert!(validate_label("subtty.test-1").is_ok());
+        for name in ["", "a/b", "a;b", "../other"] {
+            assert!(validate_label(name).is_err());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
     pub fn execute(action: ServiceAction) -> Result<(), String> {
+        let name = match &action {
+            ServiceAction::Install { name, .. } | ServiceAction::Uninstall { name }
+            | ServiceAction::Start { name } | ServiceAction::Stop { name }
+            | ServiceAction::Status { name } => name,
+        };
+        validate_label(name)?;
+        let domain = format!("gui/{}", unsafe { libc::geteuid() });
+        let target = format!("{domain}/{}", launchd_label(name));
+        let loaded = || run_cmd("launchctl", &["print", &target]).is_ok();
         match action {
             ServiceAction::Install {
                 name,
@@ -134,9 +166,9 @@ mod non_win {
                         .join(format!("{name}.json"))
                 });
                 save_file_config(&cfg_path, &agent_cfg)?;
-                let exe = std::env::current_exe()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|_| "/opt/homebrew/bin/subtty".to_string());
+                let cfg_path = fs::canonicalize(cfg_path).map_err(|e| e.to_string())?;
+                let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+                let exe = plist_text(&exe.display().to_string());
                 let label = launchd_label(&name);
                 let plist_path = launchd_plist_path(&name)?;
                 if let Some(parent) = plist_path.parent() {
@@ -144,7 +176,7 @@ mod non_win {
                         .map_err(|e| format!("failed to create LaunchAgents dir: {e}"))?;
                 }
                 let log_dir = PathBuf::from(&home).join("Library").join("Logs");
-                let _ = fs::create_dir_all(&log_dir);
+                fs::create_dir_all(&log_dir).map_err(|e| e.to_string())?;
                 let log_path = log_dir.join(format!("subtty-{name}.log"));
                 let plist = format!(
                     r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -153,11 +185,15 @@ mod non_win {
 <dict>
   <key>Label</key>
   <string>{label}</string>
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
   <key>ProgramArguments</key>
   <array>
     <string>{exe}</string>
     <string>agent</string>
     <string>--service-run</string>
+    <string>--service-name</string>
+    <string>{name}</string>
     <string>--config</string>
     <string>{}</string>
   </array>
@@ -172,9 +208,9 @@ mod non_win {
 </dict>
 </plist>
 "#,
-                    cfg_path.display(),
-                    log_path.display(),
-                    log_path.display()
+                    plist_text(&cfg_path.display().to_string()),
+                    plist_text(&log_path.display().to_string()),
+                    plist_text(&log_path.display().to_string())
                 );
                 fs::write(&plist_path, plist)
                     .map_err(|e| format!("failed to write {}: {e}", plist_path.display()))?;
@@ -186,9 +222,9 @@ mod non_win {
             }
             ServiceAction::Uninstall { name } => {
                 let plist = launchd_plist_path(&name)?;
-                let _ = Command::new("launchctl")
-                    .args(["unload", "-w", &plist.display().to_string()])
-                    .output();
+                if loaded() {
+                    run_cmd("launchctl", &["bootout", &target])?;
+                }
                 if plist.exists() {
                     fs::remove_file(&plist)
                         .map_err(|e| format!("failed to remove {}: {e}", plist.display()))?;
@@ -198,28 +234,26 @@ mod non_win {
             }
             ServiceAction::Start { name } => {
                 let plist = launchd_plist_path(&name)?;
-                run_cmd("launchctl", &["load", "-w", &plist.display().to_string()])?;
+                run_cmd("launchctl", &["enable", &target])?;
+                if loaded() {
+                    run_cmd("launchctl", &["kickstart", &target])?;
+                } else {
+                    run_cmd("launchctl", &["bootstrap", &domain, &plist.display().to_string()])?;
+                }
                 println!("Started macOS LaunchAgent '{}'.", launchd_label(&name));
                 Ok(())
             }
             ServiceAction::Stop { name } => {
-                let plist = launchd_plist_path(&name)?;
-                run_cmd("launchctl", &["unload", &plist.display().to_string()])?;
+                if loaded() {
+                    run_cmd("launchctl", &["bootout", &target])?;
+                }
                 println!("Stopped macOS LaunchAgent '{}'.", launchd_label(&name));
                 Ok(())
             }
             ServiceAction::Status { name } => {
-                let label = launchd_label(&name);
-                match run_cmd("launchctl", &["list", &label]) {
-                    Ok(out) => {
-                        println!("Service '{label}': LOADED\n{out}");
-                        Ok(())
-                    }
-                    Err(_) => {
-                        println!("Service '{label}': STOPPED");
-                        Ok(())
-                    }
-                }
+                let state = if loaded() { "LOADED" } else { "STOPPED" };
+                println!("Service '{}': {state}", launchd_label(&name));
+                Ok(())
             }
         }
     }

@@ -9,6 +9,7 @@ pub(crate) fn key(data: &[u8]) -> bool {
 }
 
 // Limited-range BT.601 NV12, averaging chroma over each 2x2 group.
+#[cfg(any(windows, test))]
 pub(crate) fn nv12(bgra: &[u8], w: usize, h: usize, dst: &mut [u8]) {
     let (y, uv) = dst.split_at_mut(w * h);
     for (j, rows) in bgra.chunks_exact(w * 8).enumerate() {

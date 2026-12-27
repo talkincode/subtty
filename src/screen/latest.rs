@@ -67,6 +67,12 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 struct Sent {
+    #[cfg(target_os="linux")]
+    generation:u32,
+    #[cfg(target_os="linux")]
+    pack_us:u64,
+    #[cfg(target_os="linux")]
+    submit_us:u64,
     avc: bool,
     moving: bool,
     id: u64,
@@ -281,6 +287,12 @@ impl Flow {
         }
         self.feedback
             .push(serde_json::json!({"id":sent.id,"tcp_us":queue,"ack_us":ack,"bytes":sent.bytes}));
+        #[cfg(target_os="linux")]
+        if let Some(feedback)=self.feedback.last_mut() {
+            feedback["generation"]=sent.generation.into();
+            feedback["pack_us"]=sent.pack_us.into();
+            feedback["submit_us"]=sent.submit_us.into();
+        }
         Ok(())
     }
 }
@@ -296,6 +308,8 @@ fn transmit(
     let mut flow = Flow::new(fps);
     let mut id = 0u64;
     let mut last_input = 0;
+    #[cfg(target_os="linux")]
+    let boost=super::pace::feedback_enabled();
     while wake.recv().is_ok() {
         while !sent.is_empty() {
             let urgent = pace.generation() != last_input && pending.lock().unwrap().frame.as_ref().is_some_and(|frame|{
@@ -321,6 +335,8 @@ fn transmit(
             )
         };
         let Some(mut frame) = frame else { continue };
+        #[cfg(target_os="linux")]
+        let mut input_generation=0;
         let mut bytes = 0;
         let mut moving = false;
         let mut avc = false;
@@ -330,6 +346,14 @@ fn transmit(
         {
             let mut meta: serde_json::Value = serde_json::from_str(meta_json)?;
             let generation = meta["input_generation"].as_u64().unwrap_or_default() as u32;
+            #[cfg(target_os="linux")]
+            {
+                input_generation=generation;
+                let feedback=boost && (generation!=last_input || meta["linux"]["second_probe"]==true)
+                    && meta["priority"]==true;
+                stream.feedback_lane(feedback);
+                meta["feedback_priority"]=feedback.into();
+            }
             // Do not drop the last available image solely because a newer
             // input arrived. It may not change any pixels.
             meta["stale_input"] = pending.lock().unwrap().stale_input.into();
@@ -352,11 +376,19 @@ fn transmit(
             last_input = generation;
             *meta_json = meta.to_string();
         }
+        #[cfg(target_os="linux")]
+        let pack_start = Instant::now();
         let mut wire = Vec::with_capacity(bytes + 1024);
         write_frame(&mut wire, &frame)?;
         let at = Instant::now();
         let queued = stream.queue_screen(wire)?;
         sent.push_back(Sent {
+            #[cfg(target_os="linux")]
+            generation:input_generation,
+            #[cfg(target_os="linux")]
+            pack_us:at.duration_since(pack_start).as_micros() as u64,
+            #[cfg(target_os="linux")]
+            submit_us:at.elapsed().as_micros() as u64,
             avc,
             moving,
             id,

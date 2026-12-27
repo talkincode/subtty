@@ -1,19 +1,31 @@
 [package]
 name = "subtty"
-version = "0.4.14"
+version = "0.7.2"
 edition = "2021"
+default-run = "subtty"
 description = "Ultra-lightweight Windows remote CLI & ConPTY agent over Subnetra Wire v1"
 license = "MIT"
 
 [[bin]]
 name = "subtty"
 path = "src/main.rs"
+required-features = ["desktop"]
+
+[[bin]]
+name = "subtty-lite"
+path = "src/lite.rs"
+required-features = ["lite"]
+
+[features]
+default = ["desktop"]
+desktop = ["dep:jpeg-encoder", "dep:subtty-linux-pixels", "dep:zbus", "dep:x11rb"]
+lite = []
 
 [dependencies]
 blake2 = "0.10"
 chacha20poly1305 = "0.10"
 getrandom = "0.2"
-jpeg-encoder = { version = "0.6", features = ["simd"] }
+jpeg-encoder = { optional = true, version = "0.6", features = ["simd"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 smoltcp = { version = "0.12", default-features = false, features = [
@@ -58,7 +70,10 @@ windows-sys = { version = "0.59", features = [
 libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-x11rb = { version = "0.13", default-features = false, features = ["xtest"] }
+rustix = { version = "1.1", features = ["event", "fs", "pipe", "thread"] }
+subtty-linux-pixels = { optional = true, path = "crates/linux-pixels" }
+zbus = { version = "=5.19.0", optional = true }
+x11rb = { optional = true, version = "0.13", default-features = false, features = ["xtest", "shm", "damage", "xfixes", "xinput"] }
 
 [profile.release]
 opt-level = "z"
@@ -83,4 +98,14 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.smoltcp]
+opt-level = 3
+
+[profile.release.package.wide]
+opt-level = 3
+
+[profile.release.package.yuv]
+opt-level = 3
+
+# Keep the hot loops speed-optimized without changing other platform binaries.
+[profile.release.package.subtty-linux-pixels]
 opt-level = 3

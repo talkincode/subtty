@@ -94,9 +94,257 @@ subtty -H win-office upgrade ./subtty-windows-amd64.exe --service-name subtty
 
 > `service install` writes the resolved config to `%ProgramData%\subtty\config.json` (Windows), `~/.config/subtty/<name>.json` (macOS), or `/etc/subtty/config.json` (Linux) with `0600` permissions on Unix so the PSK is **never** exposed in process arguments.
 
+### Headless Linux agent (v0.7.2)
+
+Use `subtty-lite` on a Linux device and the regular `subtty` client on your workstation. The agent accepts Wire v1 terminal, exec, file, directory, node-info and TCP forwarding sessions. Screen and clipboard requests are rejected after authentication. The Lite build excludes the viewer, capture backends, JPEG, X11, D-Bus and native pixel libraries. It needs a working shell (default `/bin/sh`) and devpts for interactive terminals. HTTPS enrollment through `join` uses the device's curl and CA trust store.
+
+```sh
+# Install cargo-zigbuild and Zig, then add targets once.
+rustup target add armv7-unknown-linux-musleabihf aarch64-unknown-linux-musl x86_64-unknown-linux-musl
+scripts/build-lite.sh
+# Or build a single target.
+cargo zigbuild --release --no-default-features --features lite --bin subtty-lite --target aarch64-unknown-linux-musl
+```
+
+Artifacts and SHA-256 checksums go to `dist/v0.7.2/lite/`. The 32-bit ARM variant requires an ARMv7 hard-float ABI. Cargo features are additive. Keep `--no-default-features` for Lite. A mixed-feature Lite entry point refuses to run. Regular `cargo build --release` retains the full desktop client and agent.
+
+Use the same private agent configuration as the full version. Protect it with mode 0600. Run under the appropriate device account and supervisor. The foreground agent does not require systemd. The standalone command below works without a supervisor. For managed OpenWrt installations use the IPK and procd instructions below.
+
+```sh
+subtty-lite agent --config /etc/subtty/config.json
+```
+
+| Network setting | Full | Lite |
+|---|---:|---:|
+| Concurrent TCP slots | 8 | 2 |
+| TCP RX / TX per slot | 256 / 512 KiB | 64 / 32 KiB (fixed mode 16 / 32 KiB) |
+| Total TCP ring capacity | 6 MiB | 192 KiB (fixed mode 96 KiB) |
+| Requested UDP buffer per direction | 4 MiB | 128 KiB, up to 512 KiB during bursts |
+| Packet pool limit per direction | 64 | 16 |
+
+Lite uses bounded worker channels and stops draining TCP when the receiver is busy. Linux waits on UDP and worker events between deadlines with a timer fallback. These limits apply to network buffering. Process RSS also depends on the workload. Use streamed transfers for large output because JSON exec collects command output in memory. Concurrent forwarded connections consume separate slots. A smaller receive window can reduce throughput, particularly on high-latency links.
+
+Run `cargo test --no-default-features --features lite -- --test-threads=1` and the default `cargo test -- --test-threads=1` to check both profiles.
+
+#### OpenWrt 24.10 with opkg
+
+Run `scripts/build-lite.sh` followed by `python3 scripts/build-openwrt.py` on the build machine. Select the IPK matching `opkg print-architecture` from `dist/v0.7.2/openwrt/`. Packages are provided for `aarch64_generic`, `x86_64` and `arm_cortex-a15_neon-vfpv4`. Check the CPU and hard-float ABI before using ARMv7 builds.
+
+After verifying the package checksum, copy it to the guest as `/tmp/subtty-lite.ipk`. Provision the existing private JSON configuration separately at `/etc/subtty/agent.json`. The service runs as root and grants authenticated shell access. Use dedicated device credentials, protect the JSON with mode 0600 and keep secrets out of UCI. Installation registers the init script. The default UCI configuration leaves the agent off until explicitly enabled.
+
+```sh
+opkg install /tmp/subtty-lite.ipk
+chmod 600 /etc/subtty/agent.json
+subtty-lite check --config /etc/subtty/agent.json
+uci set subtty.main.enabled='1'
+uci commit subtty
+/etc/init.d/subtty enable
+/etc/init.d/subtty reload
+/etc/init.d/subtty status
+```
+
+The named `agent` section `main` in `/etc/config/subtty` accepts `enabled` (0 or 1), `config_file` (absolute path), `buffers` (adaptive, fixed or tiny), `pressure_kib` (256–1048576), and optional `hub` (IPv4:port), `port`, `mtu` and `keepalive` overrides. An invalid reload is rejected before replacing the active instance. Correct the invalid settings and commit again before rebooting. The service uses procd respawn with a two-second delay and a five-retry threshold for repeated exits within 60 seconds.
+
+Use `opkg install /tmp/subtty-lite.ipk` with a newer package to upgrade. Review any `/etc/config/subtty-opkg` alongside the retained configuration. Use `opkg remove subtty-lite` to stop and uninstall. The private JSON is not package-owned. Keep a backup of credentials and UCI for rollback. To migrate a standalone installation, first stop the manual agent and move the existing executable aside. Do not run the two agents concurrently with the same identity.
+
+Lite acknowledges TCP promptly and uses short event waits immediately after traffic. At 16 KiB of traffic in 100 ms it increases the UDP buffer request and read batch size. It drops back after 750 ms without payload. TCP ring sizes are selected before accepting connections. Set `buffers=fixed` through UCI or `SUBTTY_FIXED_BUFFERS=1` for a standalone agent to retain the smaller rings and fixed UDP limits.
+
+On devices with a 32 MiB RAM budget, use `uci set subtty.main.buffers=tiny`, commit and reload as above. For standalone use set `SUBTTY_TINY=1`. Tiny supports one connection, 16 KiB each for TCP RX and TX, a 32 KiB UDP request per direction and single-entry worker queues. Select adaptive again to restore concurrency. Verify the OS can boot with enough available memory for the application. Kernel reservations and optional services vary across targets.
+
+Lite samples Linux MemAvailable about once a second. Below 2048 KiB (1024 KiB in tiny mode, configurable with `pressure_kib` or `SUBTTY_PRESSURE_KIB`) it reduces buffering and pacing and limits admission to one session. Below half that threshold new workers are refused. The low-memory state clears at 150% of the threshold. TCP rings remain allocated. Lite accepts incoming frames up to 256 KiB. JSON command output is limited to 256 KiB per stream (32 KiB in tiny mode). Use file transfer for larger results.
+
+Lite expires incomplete authentication after 8 seconds, pending data without TCP ACK progress after 45 seconds and stalled file transfers after 90 seconds. Under pressure the last two thresholds drop to 15 and 30 seconds. Quiet authenticated terminals do not count as stalled file transfers. Normal TCP timeouts still apply.
+
+Local send failures trigger retries at 250 ms, 500 ms, 1 s, 2 s and then 4 s. A restored route can reuse the socket and authenticated link. Silent packet loss relies on normal transport retries and the configured keepalive. A successful UDP send does not establish remote availability. Verify recovery with a fresh authenticated operation. Existing sessions may time out during long outages.
+
+For a connected POSIX shell timing check, use `python3 scripts/test-lite-pty.py subtty -H lab connect --timeout 12`. It sends three warmups and measures thirty commands on the same terminal.
+
+### Linux desktop (X11, v0.7.2)
+
+Run the agent from the logged-in user's Xorg session with the usual connection options. In the same environment, run `subtty screen permissions --json`. The check reads and discards one frame and probes XTEST without sending input. Verify `capture_ready`, `input_ready` and `display_pixels`. On the controller, open `subtty -H linux-office desktop` using your saved host alias.
+
+#### Native X11 capture
+
+On Linux, `subtty screen permissions --json` includes the extensions used to read a test frame. Check `extensions.shm`, `extensions.damage` and `extensions.cursor` in the same environment as the service. A remote X connection or an older server may not provide all three.
+
+- MIT-SHM 1.2 uses an anonymous server-provided shared file descriptor. After the server completes a write, the client reads the image from that file. If setup or reading fails, the client uses X11 GetImage.
+- XDamage plus XFixes regions track the changed bounding rectangle. The capture thread reuses an unchanged desktop, refreshes the full desktop after a size change and resynchronizes at least every two seconds of active capture. Without damage tracking, it reads the full desktop. JPEG and Tile delivery remain available.
+- XFixes composites the remote pointer at its hotspot. A pointer-only change refreshes both the old and new bounds. Without XFixes, capture omits the remote pointer and falls back to full reads.
+
+For troubleshooting, set any of `SUBTTY_DISABLE_XSHM=1`, `SUBTTY_DISABLE_XDAMAGE=1`, `SUBTTY_DISABLE_CURSOR=1` or `SUBTTY_DISABLE_XFIXES=1` in the agent environment before launch. Unset the variable to restore automatic selection. For the user service use a systemd user drop-in and restart the unit. Existing X11 access permissions still apply.
+
+#### Optional H.264 for Linux motion
+
+The standalone agent retains JPEG and Tile without additional libraries. For H.264, install the distribution FFmpeg package at `/usr/bin/ffmpeg` on the Linux desktop. On Ubuntu use `sudo apt install ffmpeg vainfo`. Verify available encoders with `ffmpeg -hide_banner -encoders`. For VA-API the desktop account needs a compatible video driver, H.264 encoding support and permission to use `/dev/dri/renderD128`. Test the device under the agent account with `vainfo --display drm --device /dev/dri/renderD128`. A render node alone does not guarantee video encoding.
+
+Use a WebCodecs-enabled browser on the loopback viewer with adaptive quality and H.264 enabled. For even frame dimensions, the X11 motion path tries FFmpeg's h264_vaapi, then in-process x264 on supported GNU/Linux builds, then FFmpeg libx264 with zero-latency settings. The first usable packet must include an IDR and parameter sets. If all encoders fail, video is disabled for that stream and the current image is sent as JPEG. A browser decode error also causes a JPEG reconnect. After 300 ms without changes the encoder closes and a sharp JPEG restores the desktop. Subsequent small changes can use Tile. Reconnect after installing a driver or changing encoder availability.
+
+For native GNU/Linux builds install the matching x264 development headers before compiling (Ubuntu package `libx264-dev`). For cross-compilation set `SUBTTY_X264_INCLUDE` to the target header directory and supply a target C compiler. The binary dynamically loads the matching system libx264 ABI and sends I420 planes directly to the encoder. The frame encoder label is `x264-inprocess`. Missing or incompatible libraries, unsupported pixel layouts and encoder errors fall back to FFmpeg. Static musl and header-free builds retain the FFmpeg path. The system x264 library is separately licensed. Review its terms before redistribution.
+
+Set `SUBTTY_DISABLE_VAAPI=1` to test software video, `SUBTTY_DISABLE_X264=1` to disable software fallback, or `SUBTTY_DISABLE_H264=1` for JPEG-only operation. Unset the variables to restore defaults. The FFmpeg path runs a private subprocess per motion stream with raw pixels on stdin and framed Annex B output on pipes. It uses no media file or network listener. Include child CPU when monitoring the user service.
+
+Linux uses a reusable SIMD bilinear scaler for 75% X11 streams with both input dimensions divisible by four and at least 24 pixels. Each independent 4 × 4 source block produces 3 × 3 pixels. Contiguous captures update only the blocks intersecting the bounding rectangle of XDamage and cursor changes. A missing region, a skipped capture or a resolution change forces a full rescale. Other ratios use the portable scaler. The motion encoder converts RGB to contiguous, limited-range BT.601 I420 before sending it to FFmpeg, halving the raw pipe payload at the same resolution.
+
+Quiet streams with XDamage wait for X11 activity, remote input or session notifications. When XI2 raw pointer motion, XFixes cursor notifications and session monitoring are available, the recovery timeout is 480 ms. Otherwise it is 125 ms. For 65 ms after input on a quiet screen, damage or a 10 ms probe can trigger local capture independently of the video interval. Once the first change has been observed, the local wait may grow to 32 ms. Input, damage and session events can still interrupt it. During the first 120 ms of quiet-desktop feedback, periodic full mirror verification can move to the next capture outside that interval. Missing bases, invalid geometry and the five-second recovery deadline still force verification. Contiguous native and partially scaled 75% updates compare only the tiles intersecting the affected blocks. Gaps restore full comparisons. On Linux the tunnel reactor can wait on UDP and a worker eventfd as soon as an interactive connection has no pending packets. The wait limit is 4 ms for 48 ms after input traffic on a recognized input channel, 20 ms during recent activity and 100 ms after 80 ms of inactivity. TCP timers and keepalives can shorten that wait. Capture still periodically checks the full desktop. The systemd user agent can monitor logind with the optional `/usr/bin/gdbus` executable (Ubuntu package `libglib2.0-bin`). Signals trigger fresh session verification. On Linux v0.6.9 each worker reuses a system D-Bus connection and queries the current logind auto session on each check. The query retrieves ID, session type, active status, lock status and display together. A connection or decoding failure falls back to loginctl with a five-second bus retry delay. No input permission is cached. The monitor itself cannot grant access. A one-second verification timer remains active. If the monitor is unavailable or exits, capture checks revert to the previous 150 ms schedule. Input authorization always checks the session independently.
+
+On Linux v0.6.9 an input can advance a motion capture after a 6 ms compositor interval. A superseded raw sample can yield to a newer capture for up to 9 ms. Feedback frames can defer thread-count changes to preserve a compatible encoder. Linux prioritizes input packets, then feedback flows, then ordinary traffic, with bounded four-packet bursts at each level. The scheduler accounts for early frames on the following cycle. It estimates encoder service time from completed work, including scaling, and schedules capture to overlap that work. The network pacing limit still applies to regular frames. Only unencoded images are replaceable in the capture slot. FFmpeg still receives one frame at a time. When supported, the encoder requests up to 512 KiB of input pipe capacity to reduce writer stalls. Denied or unsupported resize requests retain the original capacity. Quiet XDamage timeouts keep checking the cursor and session while coalescing region queries to 500 ms and periodic full-screen verification to five seconds. Activity and remote input can wake the stream earlier.
+
+Since v0.6.7 on Linux, capture, video encoding and input use overlapping thread affinity masks within the inherited CPU set. With at least four allowed CPUs, input uses the first two, capture can run on all but the last, and the encoder leaves the first available to input and capture. The original mask is restored on scope exit. Smaller CPU sets or failed affinity requests keep the system scheduler. No real-time privileges are needed.
+
+The X11 video controller measures capture through encoding completion, including queueing, separately from encoder time. Every 24 non-key frames it computes nearest-rank P95. Above 90% of the requested frame interval the controller adds 15% to the interval (30% on severe overload), up to 30% total. Each window below 75% recovers one step. A 100 ms input feedback window bypasses only this extra limit, at most once per 300 ms. Network and encoder backpressure still apply, and input can interrupt the regular cadence. The status tooltip displays the server-side P95 values, current x264 thread count, adaptive limit and backend switch count. These metrics exclude browser presentation and input transport.
+
+Software video starts with up to two x264 threads. Sustained encoder pressure can raise the count to three within the available CPU limit. Capture pressure with low encoder cost can reduce it to one. Encoder changes restart with parameter sets and an IDR. If native x264 remains slow after tuning, one bounded FFmpeg trial per stream compares encoder P95 after two warmup windows. In v0.6.8 both subsequent verification windows must beat the better native encoder P95 by more than 10% without increasing capture-to-encode P95. Failed or interrupted trials return to native encoding. Ordinary encoder failure still follows the existing fallback chain.
+
+On systems with CPU pressure stall information, each group of four non-key video frames samples the change in the CPU `some` total. At 14% contention the controller suspends backend trials, limits automatic x264 threading to two and adds one 15% delay step only when pipeline P95 exceeds the frame budget. Below 8% it resumes normal tuning. When CPU pressure is at least 3%, a run-queue wait of at least one fifth of a frame budget over four frames also marks a contention burst. The encoder reads its own Linux schedstat counters. Missing run-queue data leaves PSI active. Missing or stale pressure data retains latency-based control. The viewer receives jitter_us, sched_burst, feedback_priority and logind_bus diagnostics in frame or input metadata.
+
+Each authenticated Linux screen worker can reuse an XTEST connection for up to ten seconds between requests. Each batch rechecks session state and validates connection health, display, session ID and authority file timestamp. Uncertain identity disables reuse. Failed batches discard the connection. Input responses on a dedicated TCP flow can send up to four packets before yielding to waiting video or other traffic under the same pacing limit.
+
+The viewer canvas emits `subtty-input-timing` for instrumented replies. Durations in microseconds cover browser request, bridge lock wait, remote round trip, agent queue, dispatch, execution (including session check, connection and X11 synchronization), and reply preparation. These spans overlap. When available, `previous_tcp_us` measures local TCP enqueue completion for `previous_generation`, not network delivery. Use the matching input generation on a painted frame for visual feedback latency.
+
+Each viewer compares confirmed browser input-to-canvas samples under the current policy with those under a trial policy. During a trial input uses the inherited CPU set, avoiding affinity changes on each request. At video rates (25–30 fps), the trial retains the 6 ms first capture target under high tail latency. If a probe comes due during encoding, the producer may defer it until completion or a bounded deadline 22–26 ms from the first capture start. The ordinary capture deadline, new input and the network window still apply. No extra idle timer is installed.
+
+In v0.6.13 each policy collects two consecutive ten-sample windows. The trial requires at least a 5% reduction in pooled nearest-rank P95 (second largest of twenty), at most a 5% pooled median increase and at most a 10% median increase in either window relative to its baseline counterpart. Further windows must maintain this gain. A failed window or a sample above both twice the baseline P95 and 100 ms reverts scheduling, followed by a 16-sample cooldown. The current input can already be in flight when the previous feedback arrives. Stale feedback expires after eight seconds and a change of pressure class starts a new comparison. Missing feedback keeps the previous scheduling path. Frame telemetry includes `linux.schedule`, `inherited_cpu` and `busy_deferrals`.
+
+Local input on a quiet desktop can use the inherited CPU set and a separate capture deadline. Confirmed local feedback is tracked independently of motion trials. XDamage wakes a waiting capture without continuous idle polling. Under load a late input or long encode can temporarily shorten recovery, subject to a cooldown and the network window. An isolated severe overrun can recover after a single healthy frame. Repeated stalls still require two.
+
+Linux input replies include queue and dispatch times, CPU placement, session and identity checks, X11 validation or open, event submission, synchronization and notification timings. Optional per-thread scheduler counters distinguish CPU execution and runnable delay. Residual wait includes unaccounted time. These overlapping measurements alone cannot establish why a thread blocked.
+
+During video, `pressure_source` gives precedence to hypervisor steal time of at least 5%, then Linux run-queue pressure, then encoder P95 above 75% of a frame. The `guest_cpu` class describes the Linux system running the agent, including bare metal. `steal_pct` comes from /proc/stat deltas. Some hypervisors expose no useful steal counters. A missing or zero value cannot rule out host contention. Use independent host metrics to interpret these results.
+
+In v0.6.11, X11 checks mapped pointer positions against individual XDamage rectangles before adding cursor damage. A bounded grid also detects changes to previously stable pixels during broad repaints (five unchanged samples or 300 ms without a change). At 12 fps and below during motion, broad damage needs a matching transition in a 2×2 sample block to prevent scrolling from canceling a pending probe. The frame field `linux.association` reports `near`, `stable`, `cursor`, `ambiguous` or `unknown`. These are heuristics. Ambiguous changes can still advance the generation after 36 ms but do not train the controller. Confirmed feedback cancels an outstanding second probe. Keyboard input and missing XDamage retain the existing change detector.
+
+The browser sends the previous confirmed input-to-canvas duration with the next input. The viewer uses up to 24 samples, waits for five and expires history after eight seconds without feedback. A P95 above 48 ms moves the motion capture target from 6 to 9 ms after input at 25–30 fps, with a minimum probe spacing of 13 ms. At lower rates it targets 5 ms after input and a second capture at 18 ms (minimum spacing 9 ms). It returns to normal below 38 ms. The canvas event `subtty-presentation` reports decode, draw and wait to the next animation frame in microseconds, keyed by transport frame ID. The last interval estimates a presentation opportunity, excluding physical scanout.
+
+In v0.6.10, a first capture starting less than 18 ms after input can request one additional probe, normally at least 21 ms after input and 12 ms after the previous capture started. New input cancels the old probe. Additional probes are rate-limited to one per 150 ms, respect transport limits and reuse the original generation. Local damage may wake capture earlier. Only changed content receives feedback priority. The Linux frame field `second_probe` identifies the additional sample. A changed frame might contain unrelated motion, so use actual marker changes for end-to-end tests.
+
+When CPU contention coincides with a frame taking at least 150% of budget, the video policy tracks a spike. Two consecutive frames below or equal to 75% of budget release one delay step and cap the stale completion estimate. A new overrun cancels pending recovery. The Linux frame counters `spikes` and `recoveries` report these transitions.
+
+The browser includes response header wait and JSON processing in `browser_headers_us` and `browser_body_us`. The bridge reports input body processing, connection setup or reuse, request write, time to first response bytes and remaining frame read. The remote phase fields describe the final attempt. `remote_residual_us` subtracts agent time from first response wait only for single attempts. It includes both transport directions, buffering and scheduling. No synchronized clocks are required. Only peers returning input timing metadata receive the additional fields.
+
+The following environment variables select compatibility paths. Set them on the agent, restart the agent and reconnect. Unset them to restore defaults.
+
+| Variable | Behavior when set to 1 |
+|---|---|
+| `SUBTTY_DISABLE_INPUT_DIAGNOSTICS` | Skip per-request thread scheduler counter reads. |
+| `SUBTTY_DISABLE_FAST_RECOVERY` | Keep the previous overrun recovery and pacing. |
+| `SUBTTY_DISABLE_LOCAL_ISOLATION` | Share motion scheduling and feedback with local input as before. |
+| `SUBTTY_DISABLE_CROSS_WINDOW` | Evaluate one ten-sample window per policy as in v0.6.12. |
+| `SUBTTY_DISABLE_SCHEDULE_TRIAL` | Keep v0.6.11 input affinity and capture timing without running trials. |
+| `SUBTTY_DISABLE_BUSY_PROBE` | Do not defer a pending second probe for a busy encoder. |
+| `SUBTTY_DISABLE_DAMAGE_FEEDBACK` | Restore Linux change-only matching and fixed probe timing. |
+| `SUBTTY_DISABLE_SECOND_PROBE` | Skip the second post-input capture deadline. |
+| `SUBTTY_DISABLE_ADAPTIVE_WAKE` | Use the previous 5 ms reactor idle threshold, 80 ms maximum wait and 20 ms local probe. |
+| `SUBTTY_DISABLE_SPIKE_RECOVERY` | Use the previous latency and CPU pressure policy alone. |
+| `SUBTTY_DISABLE_LOGIND_BUS` | Use loginctl for each session query. |
+| `SUBTTY_DISABLE_SCHED_JITTER` | Ignore run-queue delay when evaluating CPU pressure. |
+| `SUBTTY_DISABLE_FEEDBACK_PRIORITY` | Restore earlier capture, encoding and transport priority for feedback frames. |
+| `SUBTTY_DISABLE_IDLE_POLL` | Restore the previous 45 ms idle threshold and 10 ms reactor wait limit. |
+| `SUBTTY_DISABLE_INPUT_REUSE` | Open an X11 connection per input batch. |
+| `SUBTTY_DISABLE_INPUT_QUEUE` | Keep the original shared send queue. |
+| `SUBTTY_DISABLE_CPU_PRESSURE` | Use latency feedback alone. |
+| `SUBTTY_DISABLE_THREAD_SCHEDULE` | Keep inherited CPU masks |
+| `SUBTTY_DISABLE_DYNAMIC_THREADS` | Use the original three x264 threads |
+| `SUBTTY_DISABLE_TAIL_FPS` | Disable P95 frame interval adjustment |
+| `SUBTTY_DISABLE_ENCODER_TRIAL` | Disable performance-based switching while preserving failure fallback |
+| `SUBTTY_DISABLE_INPROCESS` | Skip the direct x264 path and retain FFmpeg |
+| `SUBTTY_DISABLE_LOCAL_SCHEDULE` | Use the regular frame clock after input |
+| `SUBTTY_DISABLE_EVENT_BLOCK` | Use short X11 waits and the original tunnel polling timer |
+| `SUBTTY_DISABLE_INPUT_PRIORITY` | Use the earlier motion input and raw queue policy |
+| `SUBTTY_DISABLE_FRAME_BUDGET` | Use capture-only timing without encode completion feedback |
+| `SUBTTY_DISABLE_PIPE_TUNING` | Keep the default FFmpeg input pipe capacity |
+| `SUBTTY_DISABLE_IDLE_COALESCE` | Check the damage region on every idle timeout |
+| `SUBTTY_DISABLE_XEVENTS` | Use timed polling with the previous idle backoff |
+| `SUBTTY_DISABLE_DIRTY_SCALE` | Rescale the complete image with SIMD |
+| `SUBTTY_DISABLE_SESSION_WATCH` | Use periodic session verification |
+| `SUBTTY_DISABLE_SIMD_SCALE` | Use the portable scaler |
+| `SUBTTY_DISABLE_YUV` | Send RGB24 to FFmpeg |
+| `SUBTTY_DISABLE_IDLE_BACKOFF` | Keep the requested polling cadence during inactivity |
+
+The frame's `linux` metadata includes `resized`, `partial_scale`, `rect`, `event_waits`, `local_waits`, `pointer_events`, `damage_wakes`, `session_watch`, `i420` and `convert_us` for diagnostics.
+
+On the Linux viewer, hover over the status indicator for the capture-to-encode duration, work estimate, priority replacements and latest timing alert. The browser keeps up to 64 recent numeric alerts in memory and emits a `subtty-latency` event on the screen canvas. Each event carries `id`, `stage`, `us`, `budget` and `generation`. Frame stages use the frame period as a threshold. Input and viewer acknowledgements use 100 ms. ACK timings belong to the acknowledged frame, which can be older than the displayed frame. Input measurements refer to generations and may have no frame ID. On a scrolling desktop, an unrelated change can satisfy a generation, so verify visible feedback with a known marker. Run `node scripts/test-linux-latency.cjs` to check the diagnostic logic with synthetic measurements.
+
+The capture queue retains the newest unencoded X11 image while preserving the output order of AVC references and Tile updates. The viewer status tooltip reports capture queue delay, encoder input and output wait, frame packing, transport submission, TCP queue and acknowledgement timing. Values overlap and must not be summed. To exercise the optional software path and fallback on a private Xvfb display, run `SUBTTY_BIN=target/release/subtty python3 scripts/test-linux-video.py` on Linux with FFmpeg and libx264 installed.
+
+#### Graphical user service
+
+On a systemd desktop that starts `graphical-session.target`, use a stable executable path and install as the desktop user. Use a separate agent identity for each running agent. Stop any system service using the same identity before switching.
+
+```bash
+# Use an existing private agent configuration, or supply the usual agent flags.
+subtty service install --user --config "$HOME/.config/subtty/subtty.json"
+subtty service start --user
+subtty service status --user
+journalctl --user -u subtty.service -n 20
+subtty service stop --user
+subtty service uninstall --user
+```
+
+Installation resolves the agent options and saves the configuration with mode 0600. Without an explicit path it uses `$XDG_CONFIG_HOME/subtty/<name>.json`, falling back to `~/.config/subtty/<name>.json`. Use `--name` consistently for a custom unit. Installation enables subsequent graphical logins. Start it once for the current login. Uninstall retains the configuration. Commands without `--user` continue to manage the system service.
+
+The user manager must receive the graphical session environment. Check the service's own preflight log. From a terminal in that session, use `systemctl --user import-environment DISPLAY XAUTHORITY XDG_SESSION_TYPE` if the desktop did not import those variables, then restart the unit. Neither SSH nor lingering creates a graphical login.
+
+The user service requires logind to report an active, unlocked X11 session. It checks new input requests and periodically rechecks ongoing capture at 150 ms intervals. Lock detection depends on the desktop setting LockedHint and can lag the actual lock. The viewer clears the X11 canvas on stream failure and retries. Logout stops the user agent including its CLI and forwarding connections. After reboot it starts again on graphical login. Use the local console for login or unlock.
+
+The agent needs access to the session's X server. Keep its inherited `DISPLAY` and, where set, `XAUTHORITY`. The system service may lack this access even when a terminal check succeeds. Keep X server access controls enabled. Detected Wayland sessions report an unsupported desktop. Native Wayland capture, display manager login and locked-session recovery are outside this backend's scope.
+
+The viewer supports JPEG streaming and incremental tiles. XTEST provides pointer and keyboard events. Text input uses the first two levels of the X11 keymap (plain and Shift). If any character is unmapped the entire text request fails before typing. IME composition is unsupported.
+
+To exercise the Linux binary in private virtual displays, install Xvfb, xauth, xev, xsetroot, stdbuf and Python 3, then run `SUBTTY_BIN=target/release/subtty python3 scripts/test-linux-desktop.py` from the repository root.
+
+### macOS controlled desktop (v0.5.0)
+
+Run `subtty screen permissions --json` locally on the Mac. This read-only check reports console state, screen recording, Accessibility trust, event posting, logical points and backing pixels. The command checks its own process. A LaunchAgent can have different permissions from a terminal. Read the latest `macOS desktop preflight` entry in `~/Library/Logs/subtty-<name>.log` after starting the agent. A loaded job alone does not imply that capture or input is available.
+
+Install from a stable executable location as the logged-in user. Use the existing agent options and supply secrets via the normal prompt or environment. Run `subtty service start --name subtty` in that user's GUI session. To migrate an existing plist, stop the job, reinstall it with its existing settings, then start it again. The job uses the Aqua session and the user's launchd GUI domain. Grant Screen Recording for viewing and Accessibility for interaction in System Settings → Privacy & Security to the responsible app or agent executable. Restart that process and recheck after changing permissions or replacing the executable. Missing desktop permissions leave terminal access independent.
+
+The desktop supports the current unlocked user on the main display. A per-user LaunchAgent cannot start a login session or unlock a Mac. A locked session may retain its running agent. Detected locks and inactive sessions reject desktop capture and input. The lock indicator is an optional OS hint. Log in or unlock locally before connecting.
+
+Mouse commands without `--space` now use full-resolution screenshot pixels on macOS. The viewer supplies its actual frame dimensions automatically. For a scaled full-screen screenshot pass `--space WIDTHxHEIGHT` with the image dimensions. Window bounds and screenshot origins stay in logical points. For scripts using these coordinates, pass the logical display dimensions explicitly. For example, on a 2880×1800 display with 1440×900 points, the center is (1440, 900) by default, (1080, 675) with `--space 2160x1350`, or (720, 450) with `--space 1440x900`. A cropped image needs its offset applied before sending desktop coordinates.
+
+### macOS login handoff (v0.5.2, opt-in)
+
+Use the split service for **one designated local Mac account**. The standard `service install` still creates the original user-only agent. The split service uses a dedicated Subnetra identity and private subtty agent configuration. Do not start two agents with the same node ID, keys or address. Use a separate identity to retain an existing general-purpose agent.
+
+1. On the controlled Mac, configure Apple Screen Sharing for the intended account in System Settings → General → Sharing. Verify native access from a trusted client. The installer does not enable sharing, change Apple credentials, enable legacy VNC passwords or change FileVault.
+2. Put the binary and configuration on local storage accessible before user login. Use the same stable binary for both jobs. The user must own the configuration with mode 0600 or 0400. Run the script as the designated GUI user. The system job installation needs administrator approval. The `stage` action only generates and validates the two plists.
+3. Grant the installed Aqua executable Screen Recording and Accessibility. Check its startup report in `~/Library/Logs/net.talkincode.subtty.desktop-aqua.log`. Terminal permissions are separate. Restart the GUI job after permission changes.
+4. On the controller use `subtty -H studio desktop --mac-login`. When the desktop is unavailable select **Open Apple Screen Sharing** in the browser. Use a system client registered for `vnc://` with Apple account authentication. Sign in to the configured Mac user's console. Do not enter a Mac password in the subtty page. The tab retries the stream every second and resumes on the first decoded frame. Close the separate system client when done. The viewer does not terminate an existing Apple session or bring the browser to the foreground.
+
+```sh
+# Controlled Mac, from the repository. Use absolute paths.
+BIN=/usr/local/bin/subtty
+CONFIG="$HOME/.config/subtty/studio-desktop.json"
+scripts/macos-desktop.sh stage "$BIN" "$CONFIG" "$HOME/subtty-plist-preview"
+scripts/macos-desktop.sh install "$BIN" "$CONFIG"
+scripts/macos-desktop.sh status
+subtty screen recovery --json
+
+# To remove both jobs, keeping the executable and configuration
+scripts/macos-desktop.sh remove
+```
+
+The system LaunchDaemon runs as the specified non-root user. Its authenticated endpoint accepts screen requests and only one TCP destination, the Mac's loopback Apple Screen Sharing service on port 5900. It rejects remote shells, file operations, self-updates and other forwarding destinations. The per-user LaunchAgent runs in Aqua and handles desktop requests through a private Unix socket. The jobs check peer UID and executable path. The viewer with `--mac-login` requires a loopback bind and offers a temporary local port to the native client. A recent desktop-unavailable response enables new connections. Desktop frames disable new connections. Apple still authenticates every native session. Use a trusted controller and the encrypted Subnetra path. No public VNC listener is added.
+
+A missing helper, inactive console, detected lock or denied recording permission can trigger handoff. These states are not proof that the user is logged out. Screen Sharing access is subject to macOS account permissions, network policy and OS behavior. The helper does not control loginwindow, accept system passwords or unlock the disk.
+
+`screen recovery --json` is a local read-only check of OS version, Apple silicon, FileVault and launchd service settings. On supported Macs with Remote Login and network connectivity, Apple documents [FileVault recovery over SSH](https://support.apple.com/guide/security/sec8447f5049/web). An eligible result does not verify connectivity at boot. Do not assume the Subnetra or subtty daemon is available before disk unlock. No reboot, SSH login or recovery credential is used in this check.
+
+### Native macOS streaming (v0.5.1)
+
+The main display streams through ScreenCaptureKit on macOS 12.3 or later. Build on macOS with Xcode command line tools and a macOS SDK containing ScreenCaptureKit. Cargo compiles a small Objective-C bridge and weak-links ScreenCaptureKit. Windows and Linux builds skip the bridge.
+
+The capture callback retains the newest CVPixelBuffer and accumulates native damage across skipped samples. When the stream reports valid dirty rectangles the CPU mirror needs only their bounding rectangle. The first frame and missing or inconsistent damage use a full copy. Unchanged surfaces reuse the previous mirror. The mirror is still needed for motion detection, JPEG and Tile. Before sending a full desktop for widespread tiny color changes, the macOS tile path rechecks the pixels for high-contrast changes or runs of smaller differences. Sparse changes retain exact comparison.
+
+With Adaptive and H.264 enabled, a WebCodecs viewer can receive hardware H.264 during motion. Keep the DXGI checkbox at its default when using the shared video negotiation on older viewers. VideoToolbox takes the original ScreenCaptureKit CVPixelBuffer directly. The encoder requires hardware, disables frame reordering, and starts each motion segment with an independent frame. JPEG restores text clarity after motion stops. Hover over the live status for the backend, native dirty count and codec. The browser frame event includes `sck`, `cvPixelBuffer` and `vtFailed`.
+
+Missing screen permission or an inactive console blocks capture. If ScreenCaptureKit is unavailable, fails to start, stops or the display mode changes, the current connection falls back to CoreGraphics. Reconnect to retry native capture. An unsupported encoder, odd dimensions, a failed submission or an output timeout falls back to JPEG. Browser decoding failure reconnects without video. The standalone screenshot path still uses CoreGraphics.
+
+Set `SUBTTY_DISABLE_VT=1` on the agent to keep ScreenCaptureKit with JPEG and Tile, or `SUBTTY_DISABLE_SCK=1` to use the CoreGraphics path. Unset the variable and restart the agent to restore automatic selection.
+
 ## Desktop streaming
 
-Run `subtty -H win-office desktop` with v0.4.14 on both ends for all features. The browser uses one continuous HTTP response for screen frames and a separate authenticated remote session for input. Windows services subscribe to the interactive desktop helper once. The agent starts with two unacknowledged records and adjusts its window between one and four based on viewer acknowledgements, capture interval and TCP enqueue delay. While waiting for credit, it keeps only the newest pending motion image. With incremental refresh enabled, sharp images remain in sequence until the writer accepts them. Idle heartbeats cannot replace a pending image. An older agent that rejects the stream request falls back to single-frame polling.
+Run `subtty -H win-office desktop` with v0.6.0 on both ends for all features. The browser uses one continuous HTTP response for screen frames and a separate authenticated remote session for input. Windows services subscribe to the interactive desktop helper once. The agent starts with two unacknowledged records and adjusts its window between one and four based on viewer acknowledgements, capture interval and TCP enqueue delay. While waiting for credit, it keeps only the newest pending motion image. With incremental refresh enabled, sharp images remain in sequence until the writer accepts them. Idle heartbeats cannot replace a pending image. An older agent that rejects the stream request falls back to single-frame polling.
 
 The viewer defaults to 100% scale, quality 90 and a 15 fps limit. Try 75% scale and a 20 fps limit on slower links. The live counter reports frames drawn in the last second. Actual throughput depends on capture time, image content and bandwidth.
 
@@ -154,7 +402,7 @@ The status tooltip and `subtty-frame` event expose per-frame telemetry. The `tra
 
 ## Throughput tuning
 
-The userspace TCP stack uses Reno congestion control, bounded send-queue backpressure and a token-bucket egress pacer (default 4000 packets/s, ~5 MB/s of 1380-byte packets) so agent -> client transfers (`get`, tunnel egress) do not overflow WAN/NAT/Hub queues. Override the pacer with `SUBTTY_TX_PPS=<packets/s>` in the agent environment (`0` disables pacing, e.g. for fast LAN links).
+The userspace TCP stack uses Reno congestion control, bounded send-queue backpressure and a token-bucket egress pacer (desktop default 4000 packets/s) so agent -> client transfers (`get`, tunnel egress) do not overflow WAN/NAT/Hub queues. Lite starts at 4000 packets/s and adapts to acknowledged bytes and send failures, up to 24000 packets/s (8000 in tiny mode). Under memory pressure the adaptive rate is 3000 packets/s. Override the pacer with `SUBTTY_TX_PPS=<packets/s>` in the agent environment (`0` disables pacing, e.g. for fast LAN links).
 
 ## Build & Cross-Compile
 

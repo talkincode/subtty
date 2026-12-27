@@ -1,0 +1,13 @@
+[package]
+name = "subtty-linux-pixels"
+version = "0.7.2"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+wide = "=0.7.33"
+yuv = "=0.8.6"
+
+[build-dependencies]
+cc = "1.2"

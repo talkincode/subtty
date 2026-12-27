@@ -577,7 +577,8 @@ pub fn trigger_self_upgrade(staged_path: &str, service_name: &str) -> Result<Str
     #[cfg(target_os = "linux")]
     {
         let bak = backup_and_replace_unix_binary(&exe_canon, &staged_canon)?;
-        let script = format!("sleep 1; systemctl restart {service_name}");
+        let scope = if std::env::var("SUBTTY_SYSTEMD_USER").as_deref() == Ok("1") { "--user " } else { "" };
+        let script = format!("sleep 1; systemctl {scope}restart {service_name}");
         spawn_detached_sh(&script)?;
         Ok(format!(
             "replaced {} (backup: {}) and scheduled systemd restart of '{service_name}'",

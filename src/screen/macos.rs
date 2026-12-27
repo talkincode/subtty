@@ -4,6 +4,9 @@
 //! Requires "Screen Recording" (for capture) and "Accessibility" (for input) permissions in
 //! System Settings -> Privacy & Security.
 
+pub(super) mod access;
+pub(crate) mod native;
+
 use super::{RawCapture, WindowInfo};
 use std::ffi::{c_char, c_void, CStr};
 use std::ptr::null;
@@ -229,6 +232,7 @@ pub fn active_window() -> String {
 }
 
 pub(crate) fn capture_raw() -> Result<RawCapture, String> {
+    access::capture()?;
     let display = unsafe { CGMainDisplayID() };
     let bounds = unsafe { CGDisplayBounds(display) };
     let img = unsafe { CGDisplayCreateImage(display) };
@@ -295,6 +299,7 @@ pub(crate) fn capture_raw() -> Result<RawCapture, String> {
 }
 
 pub fn list_windows() -> Result<Vec<WindowInfo>, String> {
+    access::capture()?;
     let arr = unsafe {
         CGWindowListCopyWindowInfo(
             K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
@@ -361,15 +366,37 @@ pub fn list_windows() -> Result<Vec<WindowInfo>, String> {
 
 /// Map screenshot pixel `(x, y)` (in `space_w x space_h`) into macOS logical CGPoint space.
 fn map_point(x: i32, y: i32, space_w: Option<u16>, space_h: Option<u16>) -> CGPoint {
-    let bounds = unsafe { CGDisplayBounds(CGMainDisplayID()) };
-    let sw = space_w.map(|v| v as f64).filter(|&v| v > 0.0).unwrap_or(bounds.size.width);
-    let sh = space_h.map(|v| v as f64).filter(|&v| v > 0.0).unwrap_or(bounds.size.height);
-    let px = bounds.origin.x + (x as f64 / sw) * bounds.size.width;
-    let py = bounds.origin.y + (y as f64 / sh) * bounds.size.height;
+    let display = unsafe { CGMainDisplayID() };
+    let bounds = unsafe { CGDisplayBounds(display) };
+    let space = match (space_w, space_h) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => (w as usize, h as usize),
+        _ => access::pixels(display).unwrap_or((bounds.size.width as usize, bounds.size.height as usize)),
+    };
+    project(x, y, bounds, space)
+}
+
+fn project(x: i32, y: i32, bounds: CGRect, space: (usize, usize)) -> CGPoint {
+    let axis = |v: i32, origin: f64, points: f64, pixels: usize| {
+        origin + (v as f64 * points / pixels.max(1) as f64).clamp(0.0, (points - 1.0).max(0.0))
+    };
     CGPoint {
-        x: px.clamp(bounds.origin.x, bounds.origin.x + bounds.size.width - 1.0),
-        y: py.clamp(bounds.origin.y, bounds.origin.y + bounds.size.height - 1.0),
+        x: axis(x, bounds.origin.x, bounds.size.width, space.0),
+        y: axis(y, bounds.origin.y, bounds.size.height, space.1),
     }
+}
+
+#[test]
+fn retina_full_and_scaled_spaces_map_once() {
+    let bounds = CGRect {
+        origin: CGPoint { x: -1440.0, y: 20.0 },
+        size: CGSize { width: 1440.0, height: 900.0 },
+    };
+    for (w, h) in [(2880, 1800), (2160, 1350), (1440, 900)] {
+        let p = project(w / 2, h / 2, bounds, (w as usize, h as usize));
+        assert_eq!((p.x, p.y), (-720.0, 470.0));
+    }
+    let p = project(-10, 1800, bounds, (2880, 1800));
+    assert_eq!((p.x, p.y), (-1440.0, 919.0));
 }
 
 fn post_event(ev: CGEventRef) -> Result<(), String> {

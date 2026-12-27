@@ -117,6 +117,7 @@ fn run_client_over_wire_v1(
     let mut auth_result: Result<(), String> = Err("timeout".to_string());
     let mut collected_out = Vec::new();
     let mut exit_code = None;
+    let mut finished = false;
     let mut udp_buf = [0u8; MAX_WIRE + 64];
 
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -198,7 +199,8 @@ fn run_client_over_wire_v1(
                 (1, Frame::AuthErr(msg)) => {
                     auth_result = Err(msg);
                     s.close();
-                    return (auth_result, collected_out, None);
+                    finished = true;
+                    break;
                 }
                 (2, Frame::Data(data)) => {
                     collected_out.extend_from_slice(&data);
@@ -206,7 +208,8 @@ fn run_client_over_wire_v1(
                 (2, Frame::Exit(code)) => {
                     exit_code = Some(code);
                     s.close();
-                    return (auth_result, collected_out, exit_code);
+                    finished = true;
+                    break;
                 }
                 _ => {}
             }
@@ -227,6 +230,8 @@ fn run_client_over_wire_v1(
             }
         }
 
+        // Flush FIN before dropping the mock TCP interface.
+        if finished { break; }
         thread::sleep(Duration::from_millis(2));
     }
 
@@ -477,6 +482,7 @@ fn e2e_wire_v1_file_put_and_get() {
         let mut downloaded = Vec::new();
         let mut udp_buf = [0u8; MAX_WIRE + 64];
 
+        let mut result = None;
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
             loop {
@@ -552,8 +558,8 @@ fn e2e_wire_v1_file_put_and_get() {
                         }
                     }
                     (2, Frame::FileOk) => {
-                        s.close();
-                        return Ok(downloaded);
+                        result = Some(Ok(()));
+                        break;
                     }
                     (2, Frame::FileMeta(_)) => {}
                     (2, Frame::Data(chunk)) => {
@@ -564,12 +570,12 @@ fn e2e_wire_v1_file_put_and_get() {
                         let mut b = Vec::new();
                         write_frame(&mut b, &Frame::FileOk).unwrap();
                         tx_queue.extend(b);
-                        s.close();
-                        return Ok(downloaded);
+                        result = Some(Ok(()));
+                        break;
                     }
                     (_, Frame::FileErr(msg)) => {
-                        s.close();
-                        return Err(msg);
+                        result = Some(Err(msg));
+                        break;
                     }
                     _ => {}
                 }
@@ -582,12 +588,18 @@ fn e2e_wire_v1_file_put_and_get() {
                 }
             }
 
+            // Commit the final FileOk and send FIN before releasing the listener.
+            let finished = result.is_some() && tx_queue.is_empty();
+            if finished { s.close(); }
             iface.poll(now(start), &mut dev, &mut sockets);
             if let Some(dst) = *agent_udp_addr {
                 while let Some(ip_pkt) = dev.tx.pop_front() {
                     let dg = hub_link.encode_data(&ip_pkt).unwrap();
                     let _ = hub_udp.send_to(&dg, dst);
                 }
+            }
+            if finished {
+                return result.unwrap().map(|()| downloaded);
             }
             thread::sleep(Duration::from_millis(2));
         }
@@ -627,13 +639,14 @@ fn e2e_wire_v1_file_put_and_get() {
         None,
         41003,
     );
-    assert!(missing.is_err(), "missing file must return FileErr");
+    assert!(!missing.unwrap_err().to_lowercase().contains("timeout"));
 
     let _ = std::fs::remove_file(&remote_file);
     stop.store(true, Ordering::Relaxed);
     let _ = agent_thread.join();
 }
 
+#[cfg(feature = "desktop")]
 #[test]
 fn e2e_wire_v1_screen_shot_windows_and_input() {
     use subtty::screen::{FrameMeta, ScreenRequest, ScreenResponse};
@@ -1257,7 +1270,12 @@ impl<'a> WireV1TestConn<'a> {
             rows: 24,
             command: command.to_string(),
         }));
-        assert_eq!(conn.recv_frame(), Frame::AuthOk);
+        let expected = if !cfg!(feature = "desktop") && matches!(mode, SessionMode::Screen) {
+            Frame::AuthErr("desktop unavailable on headless agent".into())
+        } else {
+            Frame::AuthOk
+        };
+        assert_eq!(conn.recv_frame(), expected);
         conn
     }
 
@@ -1621,4 +1639,16 @@ fn e2e_wire_v1_tcp_forward_echo() {
     let _ = echo_thread.join();
     stop.store(true, Ordering::Relaxed);
     let _ = agent_thread.join();
+}
+
+#[cfg(not(feature = "desktop"))]
+#[test]
+fn headless_declines_screen_and_remains_available() {
+    let (udp, mut link, addr, key, stop, agent) = spawn_e2e_agent(&"ab".repeat(32), 19, None);
+    WireV1TestConn::connect_and_auth(&udp, &mut link, addr, key, SessionMode::Screen, "", 43101).close();
+    let mut conn = WireV1TestConn::connect_and_auth(&udp, &mut link, addr, key, SessionMode::NodeInfo, "", 43102);
+    assert!(matches!(conn.recv_frame(), Frame::ScreenResp(_)));
+    conn.close();
+    stop.store(true, Ordering::Relaxed);
+    agent.join().unwrap();
 }

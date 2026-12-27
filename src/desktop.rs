@@ -15,7 +15,14 @@ use std::thread;
 
 const DESKTOP_HTML: &str = include_str!("desktop.html");
 
+pub(crate) const APPLE_SHARING: &str = "127.0.0.1:5900";
+
+#[path="input_transport.rs"]
+mod input_transport;
+
 struct RemoteConn {
+    login_port: Option<u16>,
+    login_needed: Arc<Mutex<Option<std::time::Instant>>>,
     target: String,
     auth_key: Key,
     timeout_secs: Option<u64>,
@@ -38,11 +45,25 @@ impl RemoteConn {
     }
 
     fn send_req(&mut self, req: &ScreenRequest) -> Result<Frame, String> {
-        let json = serde_json::to_string(req).map_err(|e| format!("serialize req: {e}"))?;
+        self.send_timed(req,None,&mut input_transport::Timing::default())
+    }
+
+    fn send_timed(&mut self, req:&ScreenRequest, sample:Option<[u32;3]>, timing:&mut input_transport::Timing) -> Result<Frame,String>{
+        use std::time::Instant;
+        let json = if let Some(sample)=sample {
+            let mut object=serde_json::to_value(req).map_err(|e| e.to_string())?;
+            object["x11_feedback"]=serde_json::json!(sample);
+            serde_json::to_string(&object)
+        } else {serde_json::to_string(req)}.map_err(|e| format!("serialize req: {e}"))?;
         let mut attempt = 0;
         loop {
             attempt += 1;
+            timing.attempts=attempt;
+            timing.reused=self.stream.is_some();
+            let at=Instant::now();
             let s = self.ensure_connected()?;
+            timing.connect=at.elapsed().as_micros() as u64;
+            let write=Instant::now();
             if let Err(e) = write_frame(s, &Frame::ScreenReq(json.clone())) {
                 self.stream = None;
                 if attempt >= 2 {
@@ -50,7 +71,15 @@ impl RemoteConn {
                 }
                 continue;
             }
-            match read_frame(s) {
+            timing.write=write.elapsed().as_micros() as u64;
+            let wait=Instant::now();
+            let mut r=input_transport::FirstRead{reader:s,first:None};
+            let result=read_frame(&mut r);
+            let end=Instant::now();
+            let first=r.first.unwrap_or(end);
+            timing.first=first.duration_since(wait).as_micros() as u64;
+            timing.body=end.duration_since(first).as_micros() as u64;
+            match result {
                 Ok(frame) => return Ok(frame),
                 Err(e) => {
                     self.stream = None;
@@ -71,6 +100,29 @@ pub fn run_desktop_viewer(
     open_browser: bool,
     debug: bool,
 ) -> Result<(), String> {
+    run_viewer(target, auth_key, listen_addr, timeout_secs, open_browser, debug, false)
+}
+
+pub fn run_with_mac_login(
+    target: &str,
+    auth_key: Key,
+    listen_addr: &str,
+    timeout_secs: Option<u64>,
+    open_browser: bool,
+    debug: bool,
+) -> Result<(), String> {
+    run_viewer(target, auth_key, listen_addr, timeout_secs, open_browser, debug, true)
+}
+
+fn run_viewer(
+    target: &str,
+    auth_key: Key,
+    listen_addr: &str,
+    timeout_secs: Option<u64>,
+    open_browser: bool,
+    debug: bool,
+    mac_login: bool,
+) -> Result<(), String> {
     // Verify connection upfront before opening browser
     let initial_stream =
         connect_screen_session(target, auth_key, timeout_secs.or(Some(15)), debug)?;
@@ -80,6 +132,30 @@ pub fn run_desktop_viewer(
     let local_addr = listener
         .local_addr()
         .map_err(|e| format!("local_addr failed: {e}"))?;
+    let login_needed = Arc::new(Mutex::new(None::<std::time::Instant>));
+    let login_port = if mac_login {
+        if !local_addr.ip().is_loopback() {
+            return Err("--mac-login requires a loopback viewer".into());
+        }
+        let relay = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        let port = relay.local_addr().map_err(|e| e.to_string())?.port();
+        let host = target.to_owned();
+        let gate = Arc::clone(&login_needed);
+        thread::spawn(move || {
+            for local in relay.incoming().flatten() {
+                // Never offer new native sessions after the desktop returns.
+                if !gate.lock().unwrap().is_some_and(|t| t.elapsed().as_secs() < 5) {
+                    continue;
+                }
+                let host = host.clone();
+                thread::spawn(move || {
+                    let _ = crate::tunnel::handle_local_forward_conn(local, APPLE_SHARING,
+                        &|dest| crate::client::connect_tcp_forward(&host, auth_key, dest, timeout_secs, debug), debug);
+                });
+            }
+        });
+        Some(port)
+    } else { None };
     let url = format!("http://{local_addr}/");
 
     eprintln!("subtty desktop viewer ready:");
@@ -92,6 +168,8 @@ pub fn run_desktop_viewer(
     }
 
     let conn = Arc::new(Mutex::new(RemoteConn {
+        login_port,
+        login_needed,
         target: target.to_string(),
         auth_key,
         timeout_secs,
@@ -166,9 +244,9 @@ fn stream_http(
         tiles: parse_query_param(query, "tiles").as_deref() == Some("1"),
         adaptive: parse_query_param(query, "adaptive").as_deref() != Some("0"),
     };
-    let (target, key, timeout, debug) = {
+    let (target, key, timeout, debug, login_needed) = {
         let c = conn.lock().unwrap();
-        (c.target.clone(), c.auth_key, c.timeout_secs, c.debug)
+        (c.target.clone(), c.auth_key, c.timeout_secs, c.debug, Arc::clone(&c.login_needed))
     };
     let mut remote = connect_screen_session(&target, key, timeout.or(Some(15)), debug)
         .map_err(std::io::Error::other)?;
@@ -185,6 +263,7 @@ fn stream_http(
         let mut frame = read_frame(&mut remote)?;
         let read_us = started.elapsed().as_micros() as u64;
         if let Frame::ScreenFrame { meta_json, .. } = &mut frame {
+            *login_needed.lock().unwrap() = None;
             let mut meta: serde_json::Value = serde_json::from_str(meta_json)?;
             if let Some(transport) = meta.get_mut("transport").and_then(|v| v.as_object_mut()) {
                 transport.insert("read_us".into(),read_us.into());
@@ -193,6 +272,9 @@ fn stream_http(
         }
         if let Frame::ScreenResp(json) = &frame {
             let resp: ScreenResponse = serde_json::from_str(json)?;
+            if !resp.ok && serde_json::from_str::<serde_json::Value>(json)?["mac_login"] == true {
+                *login_needed.lock().unwrap() = Some(std::time::Instant::now());
+            }
             if first
                 && resp
                     .error
@@ -249,7 +331,10 @@ fn handle_http(mut stream: TcpStream, conn: Arc<Mutex<RemoteConn>>) -> std::io::
 
     match (method, path) {
         ("GET", "/") => {
-            let body = DESKTOP_HTML.as_bytes();
+            let port = conn.lock().unwrap().login_port;
+            let html = DESKTOP_HTML.replace("<!--APPLE_LOGIN-->", &port.map_or_else(String::new, |p|
+                format!(r#"<a id="appleLogin" href="vnc://127.0.0.1:{p}" style="color:white">Open Apple Screen Sharing</a>"#)));
+            let body = html.as_bytes();
             write!(
                 stream,
                 "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
@@ -347,6 +432,8 @@ fn handle_http(mut stream: TcpStream, conn: Arc<Mutex<RemoteConn>>) -> std::io::
             }
         }
         ("POST", "/input") => {
+            let received=std::time::Instant::now();
+            let mut phases=input_transport::Timing::default();
             let mut body = vec![0u8; content_len.min(64 * 1024)];
             if !body.is_empty() {
                 reader.read_exact(&mut body)?;
@@ -367,12 +454,28 @@ fn handle_http(mut stream: TcpStream, conn: Arc<Mutex<RemoteConn>>) -> std::io::
                     return Ok(());
                 }
             };
-            let reply = {
+            #[derive(serde::Deserialize)]
+            struct Hint { x11_feedback: Option<[u32;3]> }
+            let sample=serde_json::from_slice::<Hint>(&body).ok().and_then(|v|v.x11_feedback);
+            let queued=std::time::Instant::now();
+            let (reply,wait,remote) = {
                 let mut guard = conn.lock().unwrap();
-                guard.send_req(&req)
+                let start=std::time::Instant::now();
+                let reply=guard.send_timed(&req,sample,&mut phases);
+                (reply,start.duration_since(queued),start.elapsed())
             };
             match reply {
                 Ok(Frame::ScreenResp(json)) => {
+                    let json = if json.contains("\"input_timing\"") {
+                        let mut ack:serde_json::Value=serde_json::from_str(&json)?;
+                        if let Some(t)=ack.get_mut("input_timing").and_then(|v|v.as_object_mut()){
+                            phases.attach(t);
+                            t.insert("bridge_body_us".into(),(queued.duration_since(received).as_micros() as u64).into());
+                            t.insert("bridge_wait_us".into(),(wait.as_micros() as u64).into());
+                            t.insert("remote_us".into(),(remote.as_micros() as u64).into());
+                        }
+                        ack.to_string()
+                    }else{json};
                     write!(
                         stream,
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
