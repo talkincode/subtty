@@ -436,9 +436,15 @@ The userspace TCP stack uses Reno congestion control, bounded send-queue backpre
 
 ## Build & Cross-Compile
 
+Full and Lite use [subnetra-rs v0.1.0](https://github.com/talkincode/subnetra-rs/releases/tag/v0.1.0)
+for Wire v1, UDP transport utilities and the userspace IPv4 device. Full also
+enables the SDK's TCP bridge. Cargo fetches the tagged Git dependency on
+the first build. The committed lockfile pins its exact revision.
+
 ```bash
-# Run unit + Subnetra Wire v1 KAT + end-to-end tunnel/PTY tests
-cargo test
+# Check both profiles against the locked dependencies
+cargo test --locked
+cargo test --locked --no-default-features --features lite
 
 # Lint with zero warnings
 cargo clippy --all-targets -- -D warnings

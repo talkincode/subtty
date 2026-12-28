@@ -18,12 +18,12 @@ required-features = ["lite"]
 
 [features]
 default = ["desktop"]
-desktop = ["dep:jpeg-encoder", "dep:subtty-linux-pixels", "dep:zbus", "dep:x11rb"]
+desktop = ["subnetra-rs/bridge", "dep:jpeg-encoder", "dep:subtty-linux-pixels", "dep:zbus", "dep:x11rb"]
 lite = []
 
 [dependencies]
 blake2 = "0.10"
-chacha20poly1305 = "0.10"
+subnetra-rs = { version = "=0.1.0", git = "https://github.com/talkincode/subnetra-rs.git", tag = "v0.1.0", default-features = false, features = ["netstack", "transport"] }
 getrandom = "0.2"
 jpeg-encoder = { optional = true, version = "0.6", features = ["simd"] }
 serde = { version = "1", features = ["derive"] }

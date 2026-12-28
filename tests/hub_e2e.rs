@@ -122,7 +122,7 @@ fn run_full_hub_chain(obfuscate: bool) {
     );
 
     // 3. Start driverless `UserspaceHubBridge` for the client
-    let bridge = UserspaceHubBridge::start(ClientBridgeConfig {
+    let bridge_config = ClientBridgeConfig {
         hub_addr,
         hub_id: 1,
         client_id: 2,
@@ -134,13 +134,26 @@ fn run_full_hub_chain(obfuscate: bool) {
         obfuscate,
         keepalive_secs: 5,
         debug: false,
-    })
-    .expect("start client bridge");
+    };
+    let bridge = UserspaceHubBridge::start(bridge_config.clone()).expect("start client bridge");
     let target = bridge.local_addr().to_string();
 
     // 4. Verify `info`
     run_node_info(&target, agent_auth_key, true, Some(10), false)
         .expect("run_node_info through subtty hub");
+
+    // Independent CLI invocations each start a fresh bridge for the same peer.
+    // The agent may still have the previous TCP connection in its socket set.
+    drop(bridge);
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while agent_stats.active_sessions.load(Ordering::Relaxed) != 0
+        && std::time::Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(agent_stats.active_sessions.load(Ordering::Relaxed), 0);
+    let bridge = UserspaceHubBridge::start(bridge_config).expect("restart client bridge");
+    let target = bridge.local_addr().to_string();
 
     // 5. Verify `exec --json`
     let code = run_exec_json(

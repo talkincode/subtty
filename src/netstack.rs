@@ -5,9 +5,12 @@
 //! `smoltcp`'s IP interface, and accepted TCP connections on `listen_port` are
 //! handed off as bidirectional `ChannelStream`s to session worker threads.
 
-use crate::wire::{IngressKind, WireLink, MAX_PLAINTEXT, MAX_WIRE};
+use crate::wire::{IngressKind, WireLink, MAX_WIRE};
 use smoltcp::iface::{Config as IfaceConfig, Interface, PollResult, SocketHandle, SocketSet};
-use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
+#[cfg(test)]
+use smoltcp::phy::Device;
+use subnetra_rs::netstack::TunnelDevice;
+use subnetra_rs::transport::{next_keepalive_interval, tune_udp_limit};
 use smoltcp::socket::tcp::{
     CongestionControl, Socket as TcpSocket, SocketBuffer as TcpSocketBuffer, State as TcpState,
 };
@@ -93,99 +96,6 @@ fn arm_listener(sock: &mut TcpSocket<'_>, port: u16) -> Result<(), smoltcp::sock
 /// Returns the kernel-reported `(SO_RCVBUF, SO_SNDBUF)` sizes in bytes when readable.
 pub fn tune_udp_socket(udp: &UdpSocket) -> (Option<usize>, Option<usize>) {
     tune_udp_limit(udp, UDP_SOCK_BUF_CANDIDATES)
-}
-
-fn tune_udp_limit(udp: &UdpSocket, candidates: [i32; 4]) -> (Option<usize>, Option<usize>) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-
-        let fd = udp.as_raw_fd();
-        let tune_one = |opt: libc::c_int| -> Option<usize> {
-            for &size in &candidates {
-                let val: libc::c_int = size;
-                let rc = unsafe {
-                    libc::setsockopt(
-                        fd,
-                        libc::SOL_SOCKET,
-                        opt,
-                        (&val as *const libc::c_int).cast::<libc::c_void>(),
-                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-                    )
-                };
-                if rc == 0 {
-                    break;
-                }
-            }
-            let mut actual: libc::c_int = 0;
-            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-            let rc = unsafe {
-                libc::getsockopt(
-                    fd,
-                    libc::SOL_SOCKET,
-                    opt,
-                    (&mut actual as *mut libc::c_int).cast::<libc::c_void>(),
-                    &mut len,
-                )
-            };
-            if rc == 0 && actual > 0 {
-                Some(actual as usize)
-            } else {
-                None
-            }
-        };
-        (tune_one(libc::SO_RCVBUF), tune_one(libc::SO_SNDBUF))
-    }
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::io::AsRawSocket;
-        use windows_sys::Win32::Networking::WinSock::{
-            getsockopt, setsockopt, SOCKET, SOL_SOCKET, SO_RCVBUF, SO_SNDBUF,
-        };
-
-        let sock = udp.as_raw_socket() as SOCKET;
-        let tune_one = |opt: i32| -> Option<usize> {
-            for &size in &candidates {
-                let val: i32 = size;
-                let rc = unsafe {
-                    setsockopt(
-                        sock,
-                        SOL_SOCKET,
-                        opt,
-                        (&val as *const i32).cast::<u8>(),
-                        std::mem::size_of::<i32>() as i32,
-                    )
-                };
-                if rc == 0 {
-                    break;
-                }
-            }
-            let mut actual: i32 = 0;
-            let mut len = std::mem::size_of::<i32>() as i32;
-            let rc = unsafe {
-                getsockopt(
-                    sock,
-                    SOL_SOCKET,
-                    opt,
-                    (&mut actual as *mut i32).cast::<u8>(),
-                    &mut len,
-                )
-            };
-            if rc == 0 && actual > 0 {
-                Some(actual as usize)
-            } else {
-                None
-            }
-        };
-        (tune_one(SO_RCVBUF), tune_one(SO_SNDBUF))
-    }
-
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = udp;
-        (None, None)
-    }
 }
 
 /// Live counters for debug logging and status reporting.
@@ -384,121 +294,6 @@ impl Write for ChannelStream {
     }
 }
 
-/// Virtual IP device bridging `smoltcp` <-> Subnetra Wire v1 UDP tunnel.
-struct TunnelDevice {
-    mtu: usize,
-    rx_queue: VecDeque<Vec<u8>>,
-    tx_queue: VecDeque<Vec<u8>>,
-    rx_pool: Vec<Vec<u8>>,
-    tx_pool: Vec<Vec<u8>>,
-}
-
-impl TunnelDevice {
-    fn new(mtu: usize) -> Self {
-        Self {
-            mtu,
-            rx_queue: VecDeque::with_capacity(64),
-            tx_queue: VecDeque::with_capacity(64),
-            rx_pool: Vec::with_capacity(PACKET_POOL_LIMIT),
-            tx_pool: Vec::with_capacity(PACKET_POOL_LIMIT),
-        }
-    }
-
-    fn take_rx_buf(&mut self) -> Vec<u8> {
-        self.rx_pool
-            .pop()
-            .unwrap_or_else(|| Vec::with_capacity(MAX_PLAINTEXT))
-    }
-
-    fn return_rx_buf(&mut self, mut buf: Vec<u8>) {
-        buf.clear();
-        if self.rx_pool.len() < PACKET_POOL_LIMIT {
-            self.rx_pool.push(buf);
-        }
-    }
-
-    fn return_tx_buf(&mut self, mut buf: Vec<u8>) {
-        buf.clear();
-        if self.tx_pool.len() < PACKET_POOL_LIMIT {
-            self.tx_pool.push(buf);
-        }
-    }
-}
-
-struct TunnelRxToken<'a> {
-    pkt: Vec<u8>,
-    pool: &'a mut Vec<Vec<u8>>,
-}
-
-impl<'a> RxToken for TunnelRxToken<'a> {
-    fn consume<R, F>(mut self, f: F) -> R
-    where
-        F: FnOnce(&[u8]) -> R,
-    {
-        let res = f(&self.pkt);
-        self.pkt.clear();
-        if self.pool.len() < PACKET_POOL_LIMIT {
-            self.pool.push(self.pkt);
-        }
-        res
-    }
-}
-
-struct TunnelTxToken<'a> {
-    queue: &'a mut VecDeque<Vec<u8>>,
-    pool: &'a mut Vec<Vec<u8>>,
-}
-
-impl<'a> TxToken for TunnelTxToken<'a> {
-    fn consume<R, F>(self, len: usize, f: F) -> R
-    where
-        F: FnOnce(&mut [u8]) -> R,
-    {
-        let mut buf = self.pool.pop().unwrap_or_else(|| Vec::with_capacity(len));
-        buf.clear();
-        buf.resize(len, 0);
-        let res = f(&mut buf);
-        self.queue.push_back(buf);
-        res
-    }
-}
-
-impl Device for TunnelDevice {
-    type RxToken<'a> = TunnelRxToken<'a> where Self: 'a;
-    type TxToken<'a> = TunnelTxToken<'a> where Self: 'a;
-
-    fn receive(&mut self, _timestamp: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        let pkt = self.rx_queue.pop_front()?;
-        Some((
-            TunnelRxToken {
-                pkt,
-                pool: &mut self.rx_pool,
-            },
-            TunnelTxToken {
-                queue: &mut self.tx_queue,
-                pool: &mut self.tx_pool,
-            },
-        ))
-    }
-
-    fn transmit(&mut self, _timestamp: SmolInstant) -> Option<Self::TxToken<'_>> {
-        if self.tx_queue.len() >= TX_QUEUE_CAP {
-            return None;
-        }
-        Some(TunnelTxToken {
-            queue: &mut self.tx_queue,
-            pool: &mut self.tx_pool,
-        })
-    }
-
-    fn capabilities(&self) -> DeviceCapabilities {
-        let mut caps = DeviceCapabilities::default();
-        caps.medium = Medium::Ip;
-        caps.max_transmission_unit = self.mtu;
-        caps
-    }
-}
-
 struct SessionSlot {
     #[cfg(not(feature = "desktop"))]
     watch: lite_network::Watch,
@@ -523,20 +318,6 @@ pub struct ReactorConfig {
     pub mtu: usize,
     pub keepalive_secs: u64,
     pub debug: bool,
-}
-
-/// Compute next keepalive interval. When `obfuscate` is true, de-periodize into
-/// `[keepalive / 2, keepalive]` per Subnetra `docs/PROTOCOL.md` §3.4.
-fn next_keepalive_interval(base_secs: u64, obfuscate: bool) -> Duration {
-    let base_ms = base_secs.max(2) * 1000;
-    if !obfuscate {
-        return Duration::from_millis(base_ms);
-    }
-    let half = base_ms / 2;
-    let mut rnd = [0u8; 8];
-    let _ = getrandom::getrandom(&mut rnd);
-    let r = u64::from_le_bytes(rnd) % (half.max(1));
-    Duration::from_millis(half + r)
 }
 
 /// Run the Subnetra Wire v1 + `smoltcp` userspace TCP reactor loop.
@@ -578,7 +359,7 @@ where
     let mut burst = lite_network::Burst::default();
     #[cfg(not(feature = "desktop"))]
     let mut retry = lite_network::Retry::default();
-    let mut device = TunnelDevice::new(cfg.mtu);
+    let mut device = TunnelDevice::new(cfg.mtu, PACKET_POOL_LIMIT, TX_QUEUE_CAP);
     let start = Instant::now();
     let now_smol = |s: Instant| SmolInstant::from_millis(s.elapsed().as_millis() as i64);
 
@@ -692,15 +473,14 @@ where
                 burst = lite_network::Burst::default();
                 let sizes = if pressure.low { [32768,16384,8192,4096] } else { limits };
                 tune_udp_limit(&udp, sizes);
-                device.tx_pool.clear();
-                device.rx_pool.clear();
+                device.release_pools();
                 eprintln!("[INFO] memory pressure low={} critical={}",pressure.low,pressure.critical);
             }
             pressure.low
         };
 
         // Limit each Lite ingress batch before handing packets to smoltcp.
-        while !HEADLESS || device.rx_queue.len() < PACKET_POOL_LIMIT {
+        while !HEADLESS || device.pending_rx() < PACKET_POOL_LIMIT {
             match udp.recv_from(&mut udp_buf) {
                 Ok((n, src)) => {
                     did_work = true;
@@ -708,7 +488,7 @@ where
                     match link.decode_ingress_into(&udp_buf[..n], &mut ip_pkt) {
                         Some(IngressKind::Data) => {
                             stats.udp_rx.fetch_add(1, Ordering::Relaxed);
-                            device.rx_queue.push_back(ip_pkt);
+                            device.push_rx(ip_pkt);
                         }
                         Some(IngressKind::Keepalive) => {
                             device.return_rx_buf(ip_pkt);
@@ -958,7 +738,7 @@ where
         let burst_limit = if HEADLESS && pace_pps > 8000 { 16 } else { TX_PACE_BURST };
         pace_tokens_us = (pace_tokens_us + elapsed_us * pace_pps).min(burst_limit * 1_000_000);
         #[cfg(target_os="linux")]
-        if prioritize && !device.tx_queue.is_empty(){
+        if prioritize && !device.outgoing().is_empty(){
             let mut peers=[([0;4],0);MAX_CONCURRENT_SESSIONS];
             let mut frames=[([0;4],0);MAX_CONCURRENT_SESSIONS];
             let (mut n,mut nf)=(0,0);
@@ -972,13 +752,13 @@ where
                     }
                 }
             }
-            lanes.split(&mut device.tx_queue,&peers[..n], &frames[..nf]);
+            lanes.split(device.outgoing(),&peers[..n], &frames[..nf]);
         }
         while pace_tokens_us >= 1_000_000 {
             #[cfg(target_os="linux")]
-            let next=lanes.next(&mut device.tx_queue);
+            let next=lanes.next(device.outgoing());
             #[cfg(not(target_os="linux"))]
-            let next=device.tx_queue.pop_front();
+            let next=device.outgoing().pop_front();
             let Some(ip_pkt) = next else {
                 break;
             };
@@ -1007,7 +787,7 @@ where
         }
 
         #[cfg(target_os="linux")]
-        lanes.restore(&mut device.tx_queue);
+        lanes.restore(device.outgoing());
         #[cfg(not(feature = "desktop"))]
         if adaptive_buffers && !low {
             if let Some(bulk) = burst.observe(Instant::now(), moved) {
@@ -1048,7 +828,7 @@ where
         #[cfg(target_os="linux")]
         if did_work {
             activity = Instant::now();
-        } else if device.tx_queue.is_empty() && (adaptive || activity.elapsed() >= Duration::from_millis(if idle_poll { 5 } else { 45 }))
+        } else if device.outgoing().is_empty() && (adaptive || activity.elapsed() >= Duration::from_millis(if idle_poll { 5 } else { 45 }))
             && ((HEADLESS && idle_poll) || slots.iter().any(|s| s.attached && s.interactive.load(Ordering::Relaxed)))
         {
             // UDP and the worker eventfd interrupt this wait. Never defer a
@@ -1124,13 +904,13 @@ mod tests {
 
     #[test]
     fn device_transmit_applies_backpressure_at_queue_cap() {
-        let mut dev = TunnelDevice::new(1380);
+        let mut dev = TunnelDevice::new(1380, PACKET_POOL_LIMIT, TX_QUEUE_CAP);
         let ts = SmolInstant::from_millis(0);
         for _ in 0..TX_QUEUE_CAP {
-            dev.tx_queue.push_back(vec![0u8; 40]);
+            dev.outgoing().push_back(vec![0u8; 40]);
         }
         assert!(dev.transmit(ts).is_none(), "full tx queue must stall smoltcp");
-        dev.tx_queue.pop_front();
+        dev.outgoing().pop_front();
         assert!(dev.transmit(ts).is_some());
     }
 
