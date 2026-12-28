@@ -4,6 +4,8 @@
 
 `subtty` connects any Windows, macOS, or Linux host behind NAT into an existing [Subnetra](https://github.com/jamiesun/subnetra) hub as a standard Wire v1 spoke — with **zero kernel TUN drivers** and **zero administrator privileges required** (unless installing as a system service). Inside a single binary, it embeds a `smoltcp` userspace IPv4/TCP stack, constant-time BLAKE2b-256 challenge-response auth, native ConPTY / POSIX PTY, clean piped JSON exec, recursive directory sync, TCP/SOCKS5 tunneling, clipboard sync, UI Automation inspection, and browser remote desktop.
 
+![The subtty client uses a userspace bridge to reach a Windows, macOS, or Linux agent through either subtty hub or subnetrad. Both links use Wire v1 over UDP.](docs/images/subtty-architecture.png)
+
 ## Highlights
 
 - **Zero-driver, single binary**: No WinTUN, no OpenSSH installation, no external DLLs.
