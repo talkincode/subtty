@@ -3,7 +3,7 @@ pub mod audit;
 #[cfg(feature = "desktop")]
 pub mod client;
 #[cfg(feature = "desktop")]
-pub mod client_bridge;
+pub use subnetra_rs::client_bridge;
 #[cfg(feature = "desktop")]
 pub mod clip;
 pub mod config;
