@@ -3,6 +3,8 @@ pub mod audit;
 #[cfg(feature = "desktop")]
 pub mod client;
 #[cfg(feature = "desktop")]
+pub mod client_bridge;
+#[cfg(feature = "desktop")]
 pub mod clip;
 pub mod config;
 #[cfg(feature = "desktop")]
@@ -10,6 +12,7 @@ pub mod desktop;
 pub mod exec_pipe;
 #[cfg(feature = "desktop")]
 pub mod hosts;
+pub mod hub;
 pub mod join;
 pub mod netstack;
 pub mod prompt;

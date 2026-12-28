@@ -25,6 +25,19 @@ pub struct HostEntry {
     pub token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Optional userspace Wire v1 hub UDP endpoint (e.g. "203.0.113.1:18020") for driverless direct connect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_id: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_psk: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obfuscate: Option<bool>,
 }
 
 impl fmt::Debug for HostEntry {
@@ -37,6 +50,12 @@ impl fmt::Debug for HostEntry {
                 &self.token.as_ref().filter(|t| !t.is_empty()).map(|_| "(token set)"),
             )
             .field("note", &self.note)
+            .field("hub", &self.hub)
+            .field("hub_id", &self.hub_id)
+            .field("client_id", &self.client_id)
+            .field("client_ip", &self.client_ip)
+            .field("client_psk", &self.client_psk.as_ref().map(|p| redact_psk(p)))
+            .field("obfuscate", &self.obfuscate)
             .finish()
     }
 }
@@ -59,6 +78,10 @@ pub struct RedactedHostEntry {
     pub token_set: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hub: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_psk_fingerprint: Option<String>,
 }
 
 /// Validate a host alias name to prevent path traversal when resolving `<name>.env`.
@@ -210,6 +233,9 @@ pub fn add_host_at(path: &Path, name: &str, mut entry: HostEntry) -> Result<(), 
     entry.psk = entry.psk.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     entry.token = entry.token.filter(|s| !s.is_empty());
     entry.note = entry.note.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    entry.hub = entry.hub.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    entry.client_ip = entry.client_ip.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    entry.client_psk = entry.client_psk.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
 
     let mut store = load_hosts_from(path)?;
     store.hosts.insert(name.to_string(), entry);
@@ -269,6 +295,12 @@ pub fn parse_env_host(content: &str, source_label: &str) -> Result<HostEntry, St
     let mut psk: Option<String> = None;
     let mut token: Option<String> = None;
     let mut note: Option<String> = None;
+    let mut hub: Option<String> = None;
+    let mut hub_id: Option<u16> = None;
+    let mut client_id: Option<u16> = None;
+    let mut client_ip: Option<String> = None;
+    let mut client_psk: Option<String> = None;
+    let mut obfuscate: Option<bool> = None;
 
     for raw_line in content.lines() {
         let line = raw_line.trim();
@@ -294,6 +326,18 @@ pub fn parse_env_host(content: &str, source_label: &str) -> Result<HostEntry, St
             "SUBTTY_PSK" => psk = Some(val),
             "SUBTTY_TOKEN" => token = Some(val),
             "SUBTTY_NOTE" => note = Some(val),
+            "SUBTTY_HUB" => hub = Some(val),
+            "SUBTTY_HUB_ID" => hub_id = val.parse().ok(),
+            "SUBTTY_CLIENT_ID" => client_id = val.parse().ok(),
+            "SUBTTY_CLIENT_IP" => client_ip = Some(val),
+            "SUBTTY_CLIENT_PSK" => client_psk = Some(val),
+            "SUBTTY_OBFUSCATE" => {
+                obfuscate = match val.to_ascii_lowercase().as_str() {
+                    "true" | "1" | "yes" => Some(true),
+                    "false" | "0" | "no" => Some(false),
+                    _ => None,
+                };
+            }
             _ => {}
         }
     }
@@ -307,6 +351,12 @@ pub fn parse_env_host(content: &str, source_label: &str) -> Result<HostEntry, St
         psk,
         token,
         note,
+        hub,
+        hub_id,
+        client_id,
+        client_ip,
+        client_psk,
+        obfuscate,
     })
 }
 
@@ -362,6 +412,11 @@ pub fn list_hosts_redacted(store: &HostStore) -> Vec<RedactedHostEntry> {
                 .and_then(|s| parse_psk_hex(s).ok())
                 .map(|k| psk_fingerprint(&k));
             let token_set = entry.token.as_deref().is_some_and(|t| !t.is_empty());
+            let client_fp = entry
+                .client_psk
+                .as_deref()
+                .and_then(|s| parse_psk_hex(s).ok())
+                .map(|k| psk_fingerprint(&k));
             RedactedHostEntry {
                 name: name.clone(),
                 target: entry.target.clone(),
@@ -369,6 +424,8 @@ pub fn list_hosts_redacted(store: &HostStore) -> Vec<RedactedHostEntry> {
                 psk_fingerprint: fp,
                 token_set,
                 note: entry.note.clone(),
+                hub: entry.hub.clone(),
+                client_psk_fingerprint: client_fp,
             }
         })
         .collect()
@@ -447,6 +504,7 @@ mod tests {
                 psk: Some(psk.to_string()),
                 token: Some("super-secret-token-value".to_string()),
                 note: Some("Windows 11 workstation".to_string()),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -506,6 +564,7 @@ mod tests {
                 psk: Some(psk.to_string()),
                 token: None,
                 note: Some("From hosts.json".to_string()),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -534,6 +593,7 @@ mod tests {
                 psk: Some(raw_psk.to_string()),
                 token: Some(raw_token.to_string()),
                 note: Some("Primary".to_string()),
+                ..Default::default()
             },
         );
         store.hosts.insert(
@@ -543,6 +603,7 @@ mod tests {
                 psk: Some("not-64-hex-secret-material".to_string()),
                 token: None,
                 note: None,
+                ..Default::default()
             },
         );
 

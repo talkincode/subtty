@@ -29,6 +29,34 @@ Or enroll in one command with a Subgrid pre-auth token:
 .\subtty.exe join --server https://subgrid.example.com --token sg_enroll_... --install-service
 ```
 
+### 1b. Standalone pure-userspace Hub (`subtty hub`, no Subnetra / TUN required)
+
+If you do not already run a `subnetrad` hub, `subtty` includes a minimal pure-userspace Wire v1 Hub (no TUN driver, no root required, max 64 peers, strict unique per-peer PSKs and source-IP anti-spoofing) plus a driverless client bridge:
+
+```bash
+# Generate two unique 256-bit PSKs (one for your client, one for the remote agent)
+CLIENT_PSK=$(subtty hub keygen)
+AGENT_PSK=$(subtty hub keygen)
+
+# On a public VPS (works with both `subtty` and `subtty-lite`)
+subtty hub --listen 0.0.0.0:18020 \
+  --peer "2:10.70.0.2:${CLIENT_PSK}:laptop" \
+  --peer "10:10.70.0.10:${AGENT_PSK}:win-office"
+
+# On the remote host (agent)
+SUBTTY_PSK="$AGENT_PSK" subtty --hub 203.0.113.1:18020 --id 10 --ip 10.70.0.10/24
+
+# On your workstation (zero local TUN/VPN required — save in hosts.json once)
+SUBTTY_PSK="$AGENT_PSK" SUBTTY_CLIENT_PSK="$CLIENT_PSK" \
+  subtty hosts add win-office 10.70.0.10:2222 \
+    --hub 203.0.113.1:18020 --client-id 2 --client-ip 10.70.0.2/24
+
+subtty -H win-office exec --json -- "whoami; hostname"
+subtty -H win-office desktop
+```
+
+> Scope boundary: `subtty hub` is a lightweight userspace packet relay between `subtty` peers. For host-level L3 routing, Exit Nodes, ACL policy enforcement, larger meshes, or Subgrid NOC management, replace `subtty hub` with `subnetrad` — all `subtty` agents remain 100% wire-compatible.
+
 ### 2. Install client (macOS / Linux via Homebrew) & built-in Agent Skill
 
 ```bash

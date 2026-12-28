@@ -1,14 +1,17 @@
 mod agent_cli;
+mod hub_cli;
 use agent_cli::{cmd_agent, parse_agent_flags};
 use std::env;
 use std::io::{self, Read};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use subtty::client::{
     run_client, run_dir_get, run_dir_put, run_exec_json, run_file_get, run_file_put, run_forward,
     run_node_info, run_screen_single, run_socks5, run_upgrade,
 };
-use subtty::config::AgentConfig;
+use subtty::client_bridge::{ClientBridgeConfig, UserspaceHubBridge};
+use subtty::config::{parse_ipv4_cidr, AgentConfig, DEFAULT_HUB_ID, DEFAULT_KEEPALIVE_SECS, DEFAULT_MTU};
 use subtty::desktop::run_desktop_viewer;
 use subtty::hosts::{
     add_host, format_host_list, list_hosts_redacted, load_hosts, redact_auth_summary, remove_host,
@@ -37,6 +40,7 @@ fn print_usage() {
 
 USAGE:
   subtty [agent] [AGENT OPTIONS]            Start the remote CLI agent (no config file required)
+  subtty hub [HUB OPTIONS | keygen]         Start a pure-userspace Wire v1 Hub (no TUN, no root)
   subtty join --server <URL> --token <TOK>  Enroll host via Subgrid pre-auth token
   subtty service <ACTION> [OPTIONS]         Install/manage Windows/macOS/Linux background service
   subtty hosts <list|add|remove> [OPTIONS]  Manage saved host aliases (~/.config/subtty/hosts.json)
@@ -240,31 +244,125 @@ fn resolve_client_auth_key(
     }
 }
 
+fn maybe_start_userspace_bridge(
+    target: &str,
+    entry: Option<&HostEntry>,
+) -> Result<(String, Option<UserspaceHubBridge>), String> {
+    let hub_str = entry
+        .and_then(|e| e.hub.clone())
+        .or_else(|| env::var("SUBTTY_HUB").ok().filter(|s| !s.trim().is_empty()));
+    let Some(hub_str) = hub_str else {
+        return Ok((target.to_string(), None));
+    };
+
+    let hub_addr: SocketAddr = hub_str
+        .parse()
+        .map_err(|_| format!("invalid hub address '{hub_str}' (expected IP:PORT)"))?;
+    let remote_target: SocketAddr = target
+        .parse()
+        .map_err(|_| format!("invalid overlay target '{target}' for userspace hub bridge (expected IPV4:PORT)"))?;
+
+    let hub_id = entry
+        .and_then(|e| e.hub_id)
+        .or_else(|| {
+            env::var("SUBTTY_HUB_ID")
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+        })
+        .unwrap_or(DEFAULT_HUB_ID);
+
+    let client_id = entry
+        .and_then(|e| e.client_id)
+        .or_else(|| {
+            env::var("SUBTTY_CLIENT_ID")
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+        })
+        .ok_or_else(|| {
+            "userspace hub mode requires client_id (in hosts.json or SUBTTY_CLIENT_ID)".to_string()
+        })?;
+
+    let client_ip_str = entry
+        .and_then(|e| e.client_ip.clone())
+        .or_else(|| {
+            env::var("SUBTTY_CLIENT_IP")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .ok_or_else(|| {
+            "userspace hub mode requires client_ip (in hosts.json or SUBTTY_CLIENT_IP)".to_string()
+        })?;
+    let (client_ip, client_prefix) = parse_ipv4_cidr(&client_ip_str)?;
+
+    let client_psk_str = entry
+        .and_then(|e| e.client_psk.clone())
+        .or_else(|| {
+            env::var("SUBTTY_CLIENT_PSK")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .ok_or_else(|| {
+            "userspace hub mode requires client_psk (in hosts.json or SUBTTY_CLIENT_PSK)".to_string()
+        })?;
+    let client_psk = parse_psk_hex(&client_psk_str)?;
+
+    let obfuscate = entry
+        .and_then(|e| e.obfuscate)
+        .or_else(|| {
+            env::var("SUBTTY_OBFUSCATE").ok().and_then(|v| {
+                match v.trim().to_ascii_lowercase().as_str() {
+                    "true" | "1" | "yes" => Some(true),
+                    "false" | "0" | "no" => Some(false),
+                    _ => None,
+                }
+            })
+        })
+        .unwrap_or(true);
+
+    let bridge = UserspaceHubBridge::start(ClientBridgeConfig {
+        hub_addr,
+        hub_id,
+        client_id,
+        client_ip,
+        client_prefix,
+        client_psk,
+        remote_target,
+        mtu: DEFAULT_MTU,
+        obfuscate,
+        keepalive_secs: DEFAULT_KEEPALIVE_SECS,
+        debug: env::var("SUBTTY_DEBUG").ok().is_some_and(|v| v == "1" || v == "true"),
+    })?;
+    let local = bridge.local_addr().to_string();
+    Ok((local, Some(bridge)))
+}
+
 fn resolve_client_endpoint(
     host_alias: Option<String>,
     target_opt: Option<String>,
     psk_opt: Option<String>,
     token_opt: Option<String>,
-) -> Result<(String, [u8; 32]), String> {
+) -> Result<(String, [u8; 32], Option<UserspaceHubBridge>), String> {
     if let Some(alias) = host_alias {
         let entry = resolve_host(&alias)?;
-        let target = target_opt.unwrap_or(entry.target);
+        let target = target_opt.unwrap_or_else(|| entry.target.clone());
         let auth_key = if let Some(tok) = token_opt {
             derive_token_auth_key(&tok)
         } else if let Some(psk_s) = psk_opt {
             derive_default_auth_key(&parse_psk_hex(&psk_s)?)
-        } else if let Some(tok) = entry.token.filter(|s| !s.is_empty()) {
+        } else if let Some(tok) = entry.token.clone().filter(|s| !s.is_empty()) {
             derive_token_auth_key(&tok)
-        } else if let Some(psk_s) = entry.psk.filter(|s| !s.trim().is_empty()) {
+        } else if let Some(psk_s) = entry.psk.clone().filter(|s| !s.trim().is_empty()) {
             derive_default_auth_key(&parse_psk_hex(&psk_s)?)
         } else {
             resolve_client_auth_key(None, None)?
         };
-        Ok((target, auth_key))
+        let (effective_target, bridge) = maybe_start_userspace_bridge(&target, Some(&entry))?;
+        Ok((effective_target, auth_key, bridge))
     } else {
         let target = resolve_target(target_opt)?;
         let auth_key = resolve_client_auth_key(psk_opt, token_opt)?;
-        Ok((target, auth_key))
+        let (effective_target, bridge) = maybe_start_userspace_bridge(&target, None)?;
+        Ok((effective_target, auth_key, bridge))
     }
 }
 
@@ -343,6 +441,12 @@ fn cmd_hosts(args: &[String]) -> Result<i32, String> {
             let mut psk_opt: Option<String> = None;
             let mut token_opt: Option<String> = None;
             let mut note_opt: Option<String> = None;
+            let mut hub_opt: Option<String> = None;
+            let mut hub_id_opt: Option<u16> = None;
+            let mut client_id_opt: Option<u16> = None;
+            let mut client_ip_opt: Option<String> = None;
+            let mut client_psk_opt: Option<String> = None;
+            let mut obfuscate_opt: Option<bool> = None;
             let mut as_json = false;
             let mut i = 0;
             while i < rest.len() {
@@ -371,9 +475,60 @@ fn cmd_hosts(args: &[String]) -> Result<i32, String> {
                                 .ok_or_else(|| "missing value for --note".to_string())?,
                         );
                     }
+                    "--hub" => {
+                        i += 1;
+                        hub_opt = Some(
+                            rest.get(i)
+                                .cloned()
+                                .ok_or_else(|| "missing value for --hub".to_string())?,
+                        );
+                    }
+                    "--hub-id" => {
+                        i += 1;
+                        let v = rest
+                            .get(i)
+                            .ok_or_else(|| "missing value for --hub-id".to_string())?;
+                        hub_id_opt =
+                            Some(v.parse().map_err(|_| format!("invalid --hub-id '{v}'"))?);
+                    }
+                    "--client-id" => {
+                        i += 1;
+                        let v = rest
+                            .get(i)
+                            .ok_or_else(|| "missing value for --client-id".to_string())?;
+                        client_id_opt =
+                            Some(v.parse().map_err(|_| format!("invalid --client-id '{v}'"))?);
+                    }
+                    "--client-ip" => {
+                        i += 1;
+                        client_ip_opt = Some(
+                            rest.get(i)
+                                .cloned()
+                                .ok_or_else(|| "missing value for --client-ip".to_string())?,
+                        );
+                    }
+                    "--client-psk" => {
+                        i += 1;
+                        client_psk_opt = Some(
+                            rest.get(i)
+                                .cloned()
+                                .ok_or_else(|| "missing value for --client-psk".to_string())?,
+                        );
+                    }
+                    "--obfuscate" => {
+                        i += 1;
+                        let v = rest
+                            .get(i)
+                            .ok_or_else(|| "missing value for --obfuscate".to_string())?;
+                        obfuscate_opt = Some(match v.to_ascii_lowercase().as_str() {
+                            "true" | "1" | "yes" => true,
+                            "false" | "0" | "no" => false,
+                            _ => return Err(format!("invalid --obfuscate '{v}' (expected true|false)")),
+                        });
+                    }
                     "--json" => as_json = true,
                     "--help" | "-h" => {
-                        eprintln!("usage: subtty hosts add <NAME> <IP:PORT> [--psk <64-HEX>] [--token <SECRET>] [--note <TEXT>] [--json]");
+                        eprintln!("usage: subtty hosts add <NAME> <IP:PORT> [--psk <64-HEX>] [--token <SECRET>] [--note <TEXT>] [--hub <IP:PORT> --client-id <ID> --client-ip <IP> --client-psk <64-HEX>] [--json]");
                         return Ok(0);
                     }
                     other if other.starts_with('-') => {
@@ -385,22 +540,30 @@ fn cmd_hosts(args: &[String]) -> Result<i32, String> {
             }
             if pos.len() != 2 {
                 return Err(
-                    "usage: subtty hosts add <NAME> <IP:PORT> [--psk <64-HEX>] [--token <SECRET>] [--note <TEXT>] [--json]"
+                    "usage: subtty hosts add <NAME> <IP:PORT> [--psk <64-HEX>] [--token <SECRET>] [--note <TEXT>] [--hub <IP:PORT> --client-id <ID> --client-ip <IP> --client-psk <64-HEX>] [--json]"
                         .to_string(),
                 );
             }
             let name = &pos[0];
             let target = &pos[1];
 
-            // Allow secure env-injected SUBTTY_PSK / SUBTTY_TOKEN when CLI flags are omitted.
+            // Allow secure env-injected SUBTTY_PSK / SUBTTY_TOKEN / SUBTTY_CLIENT_PSK when CLI flags are omitted.
             if psk_opt.is_none() && token_opt.is_none() {
                 psk_opt = env::var("SUBTTY_PSK")
                     .ok()
                     .filter(|s| !s.trim().is_empty());
                 token_opt = env::var("SUBTTY_TOKEN").ok().filter(|s| !s.is_empty());
             }
+            if hub_opt.is_some() && client_psk_opt.is_none() {
+                client_psk_opt = env::var("SUBTTY_CLIENT_PSK")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty());
+            }
             if let Some(ref psk_s) = psk_opt {
                 parse_psk_hex(psk_s)?;
+            }
+            if let Some(ref cpsk_s) = client_psk_opt {
+                parse_psk_hex(cpsk_s)?;
             }
 
             let entry = HostEntry {
@@ -408,6 +571,12 @@ fn cmd_hosts(args: &[String]) -> Result<i32, String> {
                 psk: psk_opt,
                 token: token_opt,
                 note: note_opt,
+                hub: hub_opt,
+                hub_id: hub_id_opt,
+                client_id: client_id_opt,
+                client_ip: client_ip_opt,
+                client_psk: client_psk_opt,
+                obfuscate: obfuscate_opt,
             };
             let auth_summary = redact_auth_summary(&entry);
             add_host(name, entry)?;
@@ -542,7 +711,7 @@ fn cmd_file_transfer(
         }
     };
 
-    let (target, auth_key) = resolve_client_endpoint(host_alias, target_opt, psk_opt, token_opt)?;
+    let (target, auth_key, _bridge) = resolve_client_endpoint(host_alias, target_opt, psk_opt, token_opt)?;
     match (is_put, recursive) {
         (true, false) => run_file_put(&target, auth_key, &src, &dst, timeout_secs, debug)?,
         (false, false) => run_file_get(&target, auth_key, &src, &dst, timeout_secs, debug)?,
@@ -635,7 +804,7 @@ fn cmd_client(
         return Err("subtty exec requires a command after --".to_string());
     }
 
-    let (target, auth_key) = resolve_client_endpoint(host_alias, target_opt, psk_opt, token_opt)?;
+    let (target, auth_key, _bridge) = resolve_client_endpoint(host_alias, target_opt, psk_opt, token_opt)?;
     if mode == SessionMode::Exec && as_json {
         run_exec_json(&target, auth_key, command, timeout_secs, debug)
     } else {
@@ -901,7 +1070,7 @@ fn cmd_screen(args: &[String], global_host: Option<String>) -> Result<i32, Strin
         }
     };
 
-    let (target, auth_key) = resolve_client_endpoint(host_alias, target_opt, psk_opt, token_opt)?;
+    let (target, auth_key, _bridge) = resolve_client_endpoint(host_alias, target_opt, psk_opt, token_opt)?;
     run_screen_single(
         &target,
         auth_key,
@@ -993,7 +1162,7 @@ fn cmd_clip(args: &[String], global_host: Option<String>) -> Result<i32, String>
             } else {
                 None
             };
-            let (target, auth_key) =
+            let (target, auth_key, _bridge) =
                 resolve_client_endpoint(host_alias, target_opt, psk_opt, token_opt)?;
             run_screen_single(
                 &target,
@@ -1031,7 +1200,7 @@ fn cmd_clip(args: &[String], global_host: Option<String>) -> Result<i32, String>
                 buf
             };
 
-            let (target, auth_key) =
+            let (target, auth_key, _bridge) =
                 resolve_client_endpoint(host_alias, target_opt, psk_opt, token_opt)?;
             run_screen_single(
                 &target,
@@ -1122,7 +1291,7 @@ fn cmd_forward(args: &[String], global_host: Option<String>) -> Result<i32, Stri
             .to_string()
     })?;
     let (listen_addr, remote_target) = parse_forward_spec(&spec)?;
-    let (target, auth_key) = resolve_client_endpoint(host_alias, target_opt, psk_opt, token_opt)?;
+    let (target, auth_key, _bridge) = resolve_client_endpoint(host_alias, target_opt, psk_opt, token_opt)?;
     run_forward(
         &target,
         auth_key,
@@ -1242,7 +1411,7 @@ fn cmd_socks(args: &[String], global_host: Option<String>) -> Result<i32, String
         }
     };
 
-    let (target, auth_key) = resolve_client_endpoint(host_alias, target_opt, psk_opt, token_opt)?;
+    let (target, auth_key, _bridge) = resolve_client_endpoint(host_alias, target_opt, psk_opt, token_opt)?;
     run_socks5(&target, auth_key, &listen_addr, timeout_secs, debug)?;
     Ok(0)
 }
@@ -1303,7 +1472,7 @@ fn cmd_info(args: &[String], global_host: Option<String>) -> Result<i32, String>
         i += 1;
     }
 
-    let (target, auth_key) = resolve_client_endpoint(host_alias, target_opt, psk_opt, token_opt)?;
+    let (target, auth_key, _bridge) = resolve_client_endpoint(host_alias, target_opt, psk_opt, token_opt)?;
     run_node_info(&target, auth_key, as_json, timeout_secs, debug)?;
     Ok(0)
 }
@@ -1383,7 +1552,7 @@ fn cmd_upgrade(args: &[String], global_host: Option<String>) -> Result<i32, Stri
         }
     };
 
-    let (target, auth_key) = resolve_client_endpoint(host_alias, target_opt, psk_opt, token_opt)?;
+    let (target, auth_key, _bridge) = resolve_client_endpoint(host_alias, target_opt, psk_opt, token_opt)?;
     run_upgrade(
         &target,
         auth_key,
@@ -1462,7 +1631,7 @@ fn cmd_desktop(args: &[String], global_host: Option<String>) -> Result<i32, Stri
         i += 1;
     }
 
-    let (target, auth_key) = resolve_client_endpoint(host_alias, target_opt, psk_opt, token_opt)?;
+    let (target, auth_key, _bridge) = resolve_client_endpoint(host_alias, target_opt, psk_opt, token_opt)?;
     if mac_login {
         subtty::desktop::run_with_mac_login(&target, auth_key, &listen_addr, timeout_secs, open_browser, debug)?;
     } else {
@@ -1578,6 +1747,7 @@ fn main() -> ExitCode {
         "mac-broker" if args.len() == 3 => subtty::screen::mac_service::configure(std::path::Path::new(&args[1]))
             .and_then(|_| cmd_agent(&["--service-run".into(),"--config".into(),args[2].clone()])).map(|_|0),
         "agent" => cmd_agent(&args[1..]).map(|()| 0),
+        "hub" => hub_cli::cmd_hub(&args[1..]).map(|()| 0),
         "join" => subtty::join::run_join_cli(&args[1..]).map(|()| 0),
         "service" => cmd_service(&args[1..]).map(|()| 0),
         "hosts" => cmd_hosts(&args[1..]),

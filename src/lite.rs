@@ -1,8 +1,9 @@
 //! Agent-only entry point for headless Linux appliances.
 mod agent_cli;
+mod hub_cli;
 
 fn print_usage() {
-    eprintln!("subtty-lite {} — headless agent\nUsage: subtty-lite agent --config PATH\n       subtty-lite check --config PATH\n       subtty-lite join --help\nRun in the foreground under the device supervisor. Use the full subtty client on the controller.", env!("CARGO_PKG_VERSION"));
+    eprintln!("subtty-lite {} — headless agent & userspace hub\nUsage: subtty-lite agent --config PATH\n       subtty-lite hub [--listen IP:PORT] [--config PATH | --peer ...]\n       subtty-lite hub keygen\n       subtty-lite check --config PATH\n       subtty-lite join --help\nRun in the foreground under the device supervisor. Use the full subtty client on the controller.", env!("CARGO_PKG_VERSION"));
 }
 
 fn main() -> std::process::ExitCode {
@@ -27,6 +28,7 @@ fn main() -> std::process::ExitCode {
                 Ok(())
             }),
         Some("agent") => agent_cli::cmd_agent(&args[1..]),
+        Some("hub") => hub_cli::cmd_hub(&args[1..]),
         Some("join") => subtty::join::run_join_cli(&args[1..]),
         Some("--version" | "-V" | "version") => {
             println!("subtty-lite {}", env!("CARGO_PKG_VERSION"));

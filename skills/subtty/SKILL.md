@@ -3,14 +3,14 @@ name: subtty
 description: Execute commands on remote Windows (or Unix) hosts over a Subnetra Wire v1 overlay using the local `subtty` CLI with host aliases (`-H <alias>`) or environment-injected secrets (`SUBTTY_PSK` or `SUBTTY_TOKEN`). Use when the user asks to run Windows commands, inspect Windows services/processes/files/UI trees over Subnetra, forward TCP ports/SOCKS5, sync clipboard, transfer files/directories, enroll a host via Subgrid (`subtty join`), upgrade/inspect a `subtty` agent, or troubleshoot `subtty` connectivity. Never pass plaintext PSKs or tokens in CLI arguments when invoking as an agent.
 ---
 
-# subtty (v0.4.0)
+# subtty (v0.8.0)
 
-`subtty` executes remote commands, interactive ConPTY terminals, file/directory sync, TCP/SOCKS5 tunnels, clipboard sync, UI Automation inspection, and desktop automation on Windows, macOS, and Linux hosts connected to a Subnetra Wire v1 mesh without requiring WinTUN drivers or OpenSSH.
+`subtty` executes remote commands, interactive ConPTY terminals, file/directory sync, TCP/SOCKS5 tunnels, clipboard sync, UI Automation inspection, and desktop automation on Windows, macOS, and Linux hosts connected to a Subnetra Wire v1 mesh (or standalone `subtty hub`) without requiring WinTUN drivers or OpenSSH.
 
 ## Security rules (mandatory for agents)
 
-- **Always use saved host aliases (`-H <alias>`) or environment-injected secrets** (`SUBTTY_TOKEN` / `SUBTTY_PSK`). Never pass `--psk <secret>` or `--token <secret>` on the command line where they appear in tool logs, process lists, or shell history.
-- Never print, echo, or log `SUBTTY_PSK`, `SUBTTY_TOKEN`, or `SUBTTY_JOIN_TOKEN` values.
+- **Always use saved host aliases (`-H <alias>`) or environment-injected secrets** (`SUBTTY_TOKEN` / `SUBTTY_PSK` / `SUBTTY_CLIENT_PSK`). Never pass `--psk <secret>`, `--client-psk <secret>`, or `--token <secret>` on the command line where they appear in tool logs, process lists, or shell history.
+- Never print, echo, or log `SUBTTY_PSK`, `SUBTTY_CLIENT_PSK`, `SUBTTY_TOKEN`, or `SUBTTY_JOIN_TOKEN` values.
 - Prefer `subtty exec --json` (clean non-PTY pipes, structured JSON `{ok, exit_code, duration_ms, stdout, stderr}`) over PTY `exec` or `connect` when parsing output programmatically.
 - Always set `--timeout <secs>` on commands that might hang.
 
@@ -21,6 +21,7 @@ description: Execute commands on remote Windows (or Unix) hosts over a Subnetra 
 | `SUBTTY_PSK` | 64-hex Subnetra link PSK (default auth mode) |
 | `SUBTTY_TOKEN` | Explicit app-layer auth token (takes precedence over `SUBTTY_PSK`) |
 | `SUBTTY_TARGET` | Optional default target `IP:PORT` (e.g. `10.70.0.10:2222`) when omitted from CLI |
+| `SUBTTY_HUB` / `SUBTTY_CLIENT_ID` / `SUBTTY_CLIENT_IP` / `SUBTTY_CLIENT_PSK` | Optional driverless userspace Wire v1 hub bridge parameters (or saved in `hosts.json` via `subtty hosts add --hub ...`) |
 | `SUBTTY_SERVER` / `SUBTTY_JOIN_TOKEN` | Default Subgrid URL and pre-auth token for `subtty join` |
 
 Manage saved host aliases in `~/.config/subtty/hosts.json` (`0600` on Unix; also falls back to `~/.config/subtty/<alias>.env`). `-H <alias>` / `--host <alias>` works before OR after any client subcommand:
